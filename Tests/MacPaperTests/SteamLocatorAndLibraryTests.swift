@@ -5,90 +5,6 @@ import Testing
 
 @Suite("SteamLocatorAndLibrary")
 struct SteamLocatorAndLibraryTests {
-    private func withTempDir(_ body: (URL) throws -> Void) throws {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MacPaperSteamLibraryTests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        try body(dir)
-    }
-
-    @Test func parseLibraryFoldersVDFLegacyAndModern() {
-        let legacyVDF = """
-        "LibraryFolders"
-        {
-            "TimeNextStatsReport"    "1600000000"
-            "ContentStatsID"         "-123456789"
-            "1"                      "/Volumes/External/SteamLibrary"
-            "2"                      "D:\\\\Games\\\\SteamLibrary"
-        }
-        """
-        let legacyPaths = SteamLibraryLocator.parseLibraryFoldersVDF(legacyVDF)
-        #expect(legacyPaths == [
-            "/Volumes/External/SteamLibrary",
-            "D:\\Games\\SteamLibrary"
-        ])
-
-        let modernVDF = """
-        "libraryfolders"
-        {
-            "0"
-            {
-                "path"        "/Users/example/Library/Application Support/Steam"
-                "label"       ""
-                "apps"
-                {
-                    "431960"  "123456789"
-                }
-            }
-            "1"
-            {
-                "path"        "/Volumes/NVMe/SteamLibrary"
-                "label"       "NVMe"
-            }
-        }
-        """
-        let modernPaths = SteamLibraryLocator.parseLibraryFoldersVDF(modernVDF)
-        #expect(modernPaths == [
-            "/Users/example/Library/Application Support/Steam",
-            "/Volumes/NVMe/SteamLibrary"
-        ])
-    }
-
-    @Test func discoverLocalWorkshopDirectoriesFromTempSteamRoot() throws {
-        try withTempDir { tempDir in
-            let fm = FileManager.default
-            let primaryRoot = tempDir.appendingPathComponent("PrimarySteam", isDirectory: true)
-            let secondaryRoot = tempDir.appendingPathComponent("SecondarySteam", isDirectory: true)
-
-            let primaryWorkshop = primaryRoot.appendingPathComponent("steamapps/workshop/content/431960", isDirectory: true)
-            let secondaryWorkshop = secondaryRoot.appendingPathComponent("steamapps/workshop/content/431960", isDirectory: true)
-            try fm.createDirectory(at: primaryWorkshop, withIntermediateDirectories: true)
-            try fm.createDirectory(at: secondaryWorkshop, withIntermediateDirectories: true)
-
-            let vdf = """
-            "libraryfolders"
-            {
-                "0"
-                {
-                    "path" "\(primaryRoot.path)"
-                }
-                "1"
-                {
-                    "path" "\(secondaryRoot.path)"
-                }
-            }
-            """
-            try Data(vdf.utf8).write(to: primaryRoot.appendingPathComponent("steamapps/libraryfolders.vdf"))
-
-            let locator = SteamLibraryLocator()
-            let found = locator.discoverLocalWorkshopDirectories(steamRoot: primaryRoot)
-            #expect(found.count == 2)
-            #expect(found.contains(primaryWorkshop.standardizedFileURL))
-            #expect(found.contains(secondaryWorkshop.standardizedFileURL))
-        }
-    }
-
     @MainActor
     @Test func sampleGeneratorsCreateAllThreeValidPacksAndLibraryScanAndVideoImport() async throws {
         let fm = FileManager.default
@@ -142,7 +58,6 @@ struct SteamLocatorAndLibraryTests {
 
         let store = WallpaperLibraryStore(
             appSupportURL: appSupport,
-            steamRootURL: tempDir.appendingPathComponent("EmptySteam", isDirectory: true),
             sceneSampleBuilder: { try SampleSceneGenerator.generate(in: $0) },
             autoScanOnInit: false
         )
@@ -160,5 +75,14 @@ struct SteamLocatorAndLibraryTests {
         if let previewURL = imported.previewURL {
             #expect(fm.fileExists(atPath: previewURL.path))
         }
+
+        // 4. Verify persistence round-trip
+        store.toggleFavorite(wallpaperID: imported.id)
+        store.saveState()
+        let reloaded = WallpaperLibraryStore(
+            appSupportURL: appSupport,
+            autoScanOnInit: false
+        )
+        #expect(reloaded.favoriteIDs.contains(imported.id))
     }
 }

@@ -41,40 +41,16 @@ struct SidebarView: View {
         .background(.ultraThinMaterial)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
-                if updater.hasAvailableUpdate, let latest = updater.latestRelease {
-                    Divider()
-                    Button {
-                        viewModel.isShowingUpdateSheet = true
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "arrow.down.app.fill")
-                                .foregroundStyle(.white)
-                                .font(.caption)
-                            Text("发现新版本 v\(latest.version.description)")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white)
-                            Spacer()
-                            Text("更新")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(Color.white.opacity(0.24), in: Capsule())
-                                .foregroundStyle(.white)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                }
                 Divider()
                 steamAccountCard
                 Divider()
                 SidebarTelemetryFooter(
                     coordinator: coordinator,
-                    telemetryModel: telemetryModel
+                    updater: updater,
+                    telemetryModel: telemetryModel,
+                    onOpenUpdateSheet: {
+                        viewModel.isShowingUpdateSheet = true
+                    }
                 )
             }
         }
@@ -195,28 +171,43 @@ struct SidebarView: View {
 
 private struct SidebarTelemetryFooter: View {
     @ObservedObject var coordinator: DesktopWallpaperCoordinator
+    @ObservedObject var updater: AppUpdater
     @ObservedObject var telemetryModel: TelemetryViewModel
+    let onOpenUpdateSheet: () -> Void
 
     var body: some View {
         let snap = telemetryModel.snapshot
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Circle()
                 .fill(coordinator.sessions.isEmpty ? Color.secondary.opacity(0.5) : (coordinator.isAllPaused ? Color.orange : Color.green))
                 .frame(width: 6, height: 6)
 
-            Text(String(format: "CPU %.1f%% · %.0f MB", snap.processCPUUsagePercent, snap.processMemoryMB))
+            Text(String(format: "%.1f%% · %.0f MB", snap.processCPUUsagePercent, snap.processMemoryMB))
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
 
-            Spacer()
+            Spacer(minLength: 4)
 
-            if !coordinator.sessions.isEmpty {
-                Text("\(Int(round(snap.averageFPS))) FPS")
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
-                    .foregroundStyle(Color.accentColor)
+            if updater.hasAvailableUpdate, let latest = updater.latestRelease {
+                Button(action: onOpenUpdateSheet) {
+                    Text("更新 v\(latest.version.description)")
+                        .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor, in: Capsule())
+                        .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+                .help("发现新版本，点击查看更新")
+            } else {
+                Button(action: onOpenUpdateSheet) {
+                    Text("v\(updater.currentVersion)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .help("点击检查软件更新")
             }
         }
         .padding(.horizontal, 12)

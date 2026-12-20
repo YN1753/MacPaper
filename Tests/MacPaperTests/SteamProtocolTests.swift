@@ -292,33 +292,27 @@ struct SteamProtocolTests {
             savedAt: Date(timeIntervalSince1970: 1_735_000_000)
         )
         #expect(store.saveSteamSession(session))
-        #expect(store.saveAPIKey("MY_PRIVATE_STEAM_API_KEY_123"))
+        #expect(store.saveData(Data("CUSTOM_ENCRYPTED_PAYLOAD_123".utf8), account: "custom_test_entry"))
 
         let sessionFile = tempDir.appendingPathComponent("steam_session.enc")
-        let apiKeyFile = tempDir.appendingPathComponent("steam_api_key.enc")
         #expect(fm.fileExists(atPath: sessionFile.path))
-        #expect(fm.fileExists(atPath: apiKeyFile.path))
 
         // Verify POSIX 0600 permissions
         let sessionAttrs = try fm.attributesOfItem(atPath: sessionFile.path)
-        let apiAttrs = try fm.attributesOfItem(atPath: apiKeyFile.path)
         #expect((sessionAttrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
-        #expect((apiAttrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
 
         // Verify on-disk contents are NOT plaintext
         let rawSessionBytes = try Data(contentsOf: sessionFile)
-        let rawAPIBytes = try Data(contentsOf: apiKeyFile)
         #expect(rawSessionBytes.range(of: Data("SUPER_SECRET_REFRESH_TOKEN_XYZ".utf8)) == nil)
         #expect(rawSessionBytes.range(of: Data("secret_mac_user".utf8)) == nil)
-        #expect(rawAPIBytes.range(of: Data("MY_PRIVATE_STEAM_API_KEY_123".utf8)) == nil)
 
         // Verify round-trip read and delete
         #expect(store.readSteamSession() == session)
-        #expect(store.readAPIKey() == "MY_PRIVATE_STEAM_API_KEY_123")
+        #expect(store.readData(account: "custom_test_entry") == Data("CUSTOM_ENCRYPTED_PAYLOAD_123".utf8))
         #expect(store.deleteSteamSession())
-        #expect(store.deleteAPIKey())
+        #expect(store.deleteData(account: "custom_test_entry"))
         #expect(store.readSteamSession() == nil)
-        #expect(store.readAPIKey() == nil)
+        #expect(store.readData(account: "custom_test_entry") == nil)
     }
 
     @MainActor
@@ -342,7 +336,6 @@ struct SteamProtocolTests {
         let appSupport = tempDir.appendingPathComponent("AppSupport", isDirectory: true)
         let store = WallpaperLibraryStore(
             appSupportURL: appSupport,
-            steamRootURL: tempDir.appendingPathComponent("NoSteam", isDirectory: true),
             autoScanOnInit: false
         )
 

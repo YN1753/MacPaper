@@ -9,6 +9,16 @@ struct SettingsView: View {
 
     var body: some View {
         TabView {
+            GeneralSettingsTab(
+                coordinator: viewModel.coordinator,
+                libraryStore: viewModel.libraryStore,
+                updater: viewModel.updater,
+                onOpenUpdateSheet: { viewModel.checkForUpdatesManually() }
+            )
+            .tabItem {
+                Label("通用与更新", systemImage: "gearshape")
+            }
+
             SteamAndStorageTab(
                 viewModel: viewModel,
                 steamSession: viewModel.steamSession,
@@ -17,30 +27,8 @@ struct SettingsView: View {
             .tabItem {
                 Label("Steam 与存储", systemImage: "icloud.and.arrow.down")
             }
-
-            GeneralSettingsTab(
-                coordinator: viewModel.coordinator,
-                libraryStore: viewModel.libraryStore,
-                updater: viewModel.updater,
-                onOpenUpdateSheet: { viewModel.checkForUpdatesManually() }
-            )
-            .tabItem {
-                Label("通用", systemImage: "gearshape")
-            }
-
-            PerformanceSettingsTab(
-                libraryStore: viewModel.libraryStore
-            )
-            .tabItem {
-                Label("性能", systemImage: "gauge.with.dots.needle.67percent")
-            }
-
-            OptionalSteamKeyTab(viewModel: viewModel)
-                .tabItem {
-                    Label("Steam API Key", systemImage: "key.horizontal")
-                }
         }
-        .frame(width: 580, height: 460)
+        .frame(width: 540, height: 420)
     }
 }
 
@@ -148,26 +136,11 @@ private struct SteamAndStorageTab: View {
                     .controlSize(.small)
                 }
 
-                if libraryStore.externalFolders.isEmpty && libraryStore.steamWorkshopRoots.isEmpty {
+                if libraryStore.externalFolders.isEmpty {
                     Text("尚未添加额外本地目录。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(libraryStore.steamWorkshopRoots, id: \.self) { url in
-                        HStack {
-                            Image(systemName: "externaldrive.connected.to.line.below")
-                                .foregroundStyle(.secondary)
-                            Text(url.path)
-                                .font(.caption.monospaced())
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer()
-                            Text("Steam")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
                     ForEach(libraryStore.externalFolders, id: \.self) { url in
                         HStack {
                             Image(systemName: "folder")
@@ -212,6 +185,7 @@ private struct GeneralSettingsTab: View {
                     }
                     Spacer()
                     Button("检查更新…", action: onOpenUpdateSheet)
+                        .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                 }
 
@@ -296,140 +270,5 @@ private struct GeneralSettingsTab: View {
         case .error(let msg): return "检查失败：\(msg)"
         case .idle: return "点击「检查更新…」获取 GitHub Releases 最新版本"
         }
-    }
-}
-
-private struct PerformanceSettingsTab: View {
-    @ObservedObject var libraryStore: WallpaperLibraryStore
-
-    var body: some View {
-        Form {
-            Section("帧率限制") {
-                Picker("目标 FPS", selection: settingsBinding(\.targetFPS)) {
-                    ForEach(PerformanceSettings.availableFPSOptions, id: \.self) { fps in
-                        Text("\(fps) FPS").tag(fps)
-                    }
-                }
-
-                Picker("节能降频 FPS", selection: settingsBinding(\.throttleFPS)) {
-                    Text("10 FPS").tag(10)
-                    Text("15 FPS").tag(15)
-                    Text("24 FPS").tag(24)
-                    Text("30 FPS").tag(30)
-                }
-
-                Toggle("打开 MacPaper 主窗口时暂停桌面渲染", isOn: settingsBinding(\.pauseWhileWindowVisible))
-            }
-
-            Section("智能暂停规则") {
-                Picker("全屏应用", selection: settingsBinding(\.onFullscreenApp)) {
-                    ForEach(PowerAction.allCases) { Text(localizedPowerAction($0)).tag($0) }
-                }
-                Picker("最大化窗口", selection: settingsBinding(\.onMaximizedWindow)) {
-                    ForEach(PowerAction.allCases) { Text(localizedPowerAction($0)).tag($0) }
-                }
-                Picker("其他应用播放音频", selection: settingsBinding(\.onOtherAppAudio)) {
-                    ForEach(PowerAction.allCases) { Text(localizedPowerAction($0)).tag($0) }
-                }
-                Picker("使用电池供电", selection: settingsBinding(\.onBatteryPower)) {
-                    ForEach(PowerAction.allCases) { Text(localizedPowerAction($0)).tag($0) }
-                }
-                Picker("低电量模式", selection: settingsBinding(\.onLowPowerMode)) {
-                    ForEach(PowerAction.allCases) { Text(localizedPowerAction($0)).tag($0) }
-                }
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    private func localizedPowerAction(_ action: PowerAction) -> String {
-        switch action {
-        case .continuePlaying: return "继续播放"
-        case .mute: return "静音"
-        case .throttle: return "降频节能"
-        case .pause: return "暂停"
-        }
-    }
-
-    private func settingsBinding<Value>(_ keyPath: WritableKeyPath<PerformanceSettings, Value>) -> Binding<Value> {
-        Binding(
-            get: { libraryStore.performanceSettings[keyPath: keyPath] },
-            set: { newValue in
-                libraryStore.updatePerformanceSettings { $0[keyPath: keyPath] = newValue }
-            }
-        )
-    }
-}
-
-private final class SteamKeyTabState: ObservableObject {
-    @Published var draftKey: String = ""
-    @Published var feedback: String?
-}
-
-private struct OptionalSteamKeyTab: View {
-    @ObservedObject var viewModel: AppViewModel
-    @StateObject private var uiState = SteamKeyTabState()
-
-    var body: some View {
-        Form {
-            Section {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("可选功能 · 本机加密存储（零弹窗、AES-256-GCM）", systemImage: "lock.shield")
-                        .font(.callout.weight(.semibold))
-                    Text("MacPaper 绝不内置或共享任何 Steam Web API Key。内置 Steam 登录与创意工坊下载完全不依赖此 Key。仅当你希望额外通过 Web API 刷新元数据时，才需要填写自己的个人 Key。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.vertical, 4)
-            }
-
-            Section("个人 Steam Web API Key（可选）") {
-                SecureField("粘贴你的个人 Key", text: $uiState.draftKey)
-
-                HStack {
-                    if viewModel.hasConfiguredSteamKey {
-                        Label("已保存于本机加密存储", systemImage: "checkmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.green)
-                    } else {
-                        Text("未配置（默认无需配置）")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Spacer()
-
-                    if viewModel.hasConfiguredSteamKey {
-                        Button("移除", role: .destructive) {
-                            if viewModel.deleteOptionalSteamAPIKey() {
-                                uiState.draftKey = ""
-                                uiState.feedback = "已从本机加密存储移除。"
-                            }
-                        }
-                    }
-
-                    Button("保存 Key") {
-                        let trimmed = uiState.draftKey.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty else { return }
-                        if viewModel.saveOptionalSteamAPIKey(trimmed) {
-                            uiState.draftKey = ""
-                            uiState.feedback = "已安全保存至本机加密存储（AES-256-GCM）。"
-                        } else {
-                            uiState.feedback = "保存至本机加密存储失败。"
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(uiState.draftKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-
-                if let feedback = uiState.feedback {
-                    Text(feedback)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-        .formStyle(.grouped)
     }
 }

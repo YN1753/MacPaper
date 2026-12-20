@@ -118,7 +118,6 @@ final class AppViewModel: ObservableObject {
     let governor: PerformanceGovernor
     let telemetryModel: TelemetryViewModel
     let keychain: KeychainStore
-    let steamClient: OptionalSteamMetadataClient
     let steamSession: SteamSessionManager
     let downloadManager: WorkshopDownloadManager
     let updater: AppUpdater
@@ -136,8 +135,6 @@ final class AppViewModel: ObservableObject {
     @Published var connectedDisplays: [ConnectedDisplay] = []
     @Published var statusMessage: String?
     @Published var statusIsError: Bool = false
-    @Published var isFetchingSteamMetadata: Bool = false
-    @Published var hasConfiguredSteamKey: Bool = false
 
     // Steam UI state
     @Published var isShowingSteamLogin: Bool = false
@@ -194,11 +191,9 @@ final class AppViewModel: ObservableObject {
         self.coordinator = coord
         self.telemetryModel = telemetryVM
         self.keychain = kc
-        self.steamClient = OptionalSteamMetadataClient.shared
         self.steamSession = steam
         self.downloadManager = downloader
         self.updater = AppUpdater()
-        self.hasConfiguredSteamKey = self.steamClient.hasConfiguredAPIKey
 
         // Wire completed Steam CDN downloads straight into Installed Wallpapers.
         // WorkshopDownloadManager awaits this BEFORE flipping task status to .completed.
@@ -773,20 +768,6 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    func generateSamples() {
-        Task { @MainActor in
-            do {
-                let items = try await libraryStore.generateSamplePack()
-                if let first = items.first {
-                    selectedWallpaperID = first.id
-                }
-                showTransientStatus("已生成 \(items.count) 个原生 Apple Silicon 样例壁纸", isError: false)
-            } catch {
-                showTransientStatus("生成样例失败：\(error.localizedDescription)", isError: true)
-            }
-        }
-    }
-
     func importViaPanel() {
         let panel = NSOpenPanel()
         panel.title = "导入壁纸或视频"
@@ -871,42 +852,6 @@ final class AppViewModel: ObservableObject {
         Task { @MainActor in
             await libraryStore.removeExternalFolder(url)
             refreshManagedWorkshopStorage()
-        }
-    }
-
-    // MARK: - Optional BYO Steam Metadata
-
-    func saveOptionalSteamAPIKey(_ key: String) -> Bool {
-        let ok = keychain.saveAPIKey(key)
-        hasConfiguredSteamKey = steamClient.hasConfiguredAPIKey
-        return ok
-    }
-
-    func deleteOptionalSteamAPIKey() -> Bool {
-        let ok = keychain.deleteAPIKey()
-        hasConfiguredSteamKey = steamClient.hasConfiguredAPIKey
-        return ok
-    }
-
-    func fetchOptionalSteamMetadata(for item: WallpaperItem) {
-        guard let workshopID = item.workshopID, !workshopID.isEmpty else { return }
-        guard steamClient.hasConfiguredAPIKey else {
-            showTransientStatus("请先在设置中配置可选的个人 Steam API Key", isError: true)
-            return
-        }
-        isFetchingSteamMetadata = true
-        Task { @MainActor in
-            defer { isFetchingSteamMetadata = false }
-            do {
-                if let meta = try await steamClient.fetchMetadata(workshopID: workshopID) {
-                    libraryStore.applySteamMetadata([workshopID: meta])
-                    showTransientStatus("已更新元数据：\"\(meta.title ?? item.title)\"", isError: false)
-                } else {
-                    showTransientStatus("未返回创意工坊 \(workshopID) 的详情", isError: true)
-                }
-            } catch {
-                showTransientStatus(error.localizedDescription, isError: true)
-            }
         }
     }
 

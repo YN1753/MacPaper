@@ -24,7 +24,7 @@ struct MainContentView: View {
                 updater: viewModel.updater,
                 telemetryModel: viewModel.telemetryModel
             )
-            .navigationSplitViewColumnWidth(min: 205, ideal: 235, max: 280)
+            .navigationSplitViewColumnWidth(min: 210, ideal: 232, max: 268)
         } detail: {
             detailContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -61,22 +61,18 @@ struct MainContentView: View {
                         Label("排序", systemImage: "arrow.up.arrow.down")
                     }
                     .help("排序壁纸")
-                }
 
-                Button {
-                    viewModel.importViaPanel()
-                } label: {
-                    Label("导入", systemImage: "plus")
-                }
-                .help("导入本地壁纸文件夹或视频 (⌘I)")
+                    Button {
+                        viewModel.importViaPanel()
+                    } label: {
+                        Label("导入", systemImage: "plus")
+                    }
+                    .help("导入本地壁纸文件夹或视频 (⌘I)")
 
-                ToolbarRescanButton(libraryStore: viewModel.libraryStore) {
-                    viewModel.rescanLibraries()
-                }
+                    ToolbarRescanButton(libraryStore: viewModel.libraryStore) {
+                        viewModel.rescanLibraries()
+                    }
 
-                ToolbarPlaybackButtons(coordinator: viewModel.coordinator)
-
-                if viewModel.selectedSection.isGallerySection {
                     Button {
                         withAnimation(.snappy(duration: 0.2)) {
                             viewModel.showInspector.toggle()
@@ -85,6 +81,12 @@ struct MainContentView: View {
                         Label("检查器", systemImage: "sidebar.right")
                     }
                     .help("显示/隐藏检查器 (⌥⌘I)")
+                }
+
+                ToolbarPlaybackButtons(coordinator: viewModel.coordinator)
+
+                ToolbarUpdateButton(updater: viewModel.updater) {
+                    viewModel.checkForUpdatesManually()
                 }
             }
         }
@@ -273,6 +275,35 @@ private struct ToolbarPlaybackButtons: View {
             )
         }
         .help("静音或恢复壁纸音频 (⌘M)")
+    }
+}
+
+private struct ToolbarUpdateButton: View {
+    @ObservedObject var updater: AppUpdater
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            ZStack(alignment: .topTrailing) {
+                if case .checking = updater.state {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Image(systemName: updater.hasAvailableUpdate ? "arrow.down.app.fill" : "arrow.down.app")
+                        .foregroundStyle(updater.hasAvailableUpdate ? Color.accentColor : Color.primary)
+                }
+                if updater.hasAvailableUpdate {
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 6, height: 6)
+                        .offset(x: 2, y: -2)
+                        .allowsHitTesting(false)
+                }
+            }
+        }
+        .help(updater.hasAvailableUpdate
+            ? "发现新版本 v\(updater.latestRelease?.version.description ?? "")，点击更新"
+            : "检查软件更新…")
     }
 }
 

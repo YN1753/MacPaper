@@ -186,6 +186,7 @@ struct SteamWorkshopBrowseView: View {
                 HStack(spacing: 6) {
                     TextField("搜索创意工坊壁纸…", text: $viewModel.browseSearchText)
                         .textFieldStyle(.roundedBorder)
+                        .frame(minWidth: 160, maxWidth: 320)
                         .onSubmit {
                             Task { @MainActor in
                                 await viewModel.browseWorkshop(reset: true)
@@ -204,17 +205,17 @@ struct SteamWorkshopBrowseView: View {
 
                 Spacer()
 
-                HStack(spacing: 4) {
+                Picker("类型", selection: $viewModel.browseTypeFilter) {
                     ForEach(typeOptions, id: \.0) { raw, label in
-                        Button(label) {
-                            viewModel.browseTypeFilter = raw
-                            Task { @MainActor in
-                                await viewModel.browseWorkshop(reset: true)
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(viewModel.browseTypeFilter == raw ? Color.accentColor : Color.secondary)
-                        .controlSize(.small)
+                        Text(label).tag(raw)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 224)
+                .onChange(of: viewModel.browseTypeFilter) { _, _ in
+                    Task { @MainActor in
+                        await viewModel.browseWorkshop(reset: true)
                     }
                 }
             }
@@ -328,6 +329,10 @@ struct SteamWorkshopBrowseView: View {
     }
 }
 
+private final class BrowseCardHoverState: ObservableObject {
+    @Published var isHovered: Bool = false
+}
+
 private struct BrowseWorkshopCard: View {
     let item: SteamWorkshopItem
     let isSubscribed: Bool
@@ -339,6 +344,8 @@ private struct BrowseWorkshopCard: View {
     let onCancelDownload: () -> Void
     let onRetryDownload: () -> Void
     let onApply: () -> Void
+
+    @StateObject private var hoverState = BrowseCardHoverState()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -464,9 +471,18 @@ private struct BrowseWorkshopCard: View {
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.35), lineWidth: 1)
+                .strokeBorder(
+                    hoverState.isHovered ? Color.accentColor.opacity(0.65) : Color(nsColor: .separatorColor).opacity(0.35),
+                    lineWidth: hoverState.isHovered ? 1.5 : 1
+                )
                 .allowsHitTesting(false)
         )
+        .shadow(color: .black.opacity(hoverState.isHovered ? 0.14 : 0.05), radius: hoverState.isHovered ? 8 : 3, y: hoverState.isHovered ? 3 : 1)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.14)) {
+                hoverState.isHovered = hovering
+            }
+        }
     }
 
     private func statusText(_ task: SteamDownloadTask) -> String {

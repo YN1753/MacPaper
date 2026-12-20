@@ -91,6 +91,8 @@ struct DownloadsView: View {
                         }
                     }
                     .padding(20)
+                    .frame(maxWidth: 960)
+                    .frame(maxWidth: .infinity)
                 }
                 .clipped()
             }

@@ -125,17 +125,9 @@ struct SteamSubscriptionsView: View {
                     viewModel.presentSteamLogin()
                 } label: {
                     Label("登录我的 Steam 账号", systemImage: "person.badge.key.fill")
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, 8)
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-
-                Button {
-                    viewModel.generateSamples()
-                } label: {
-                    Label("先体验内置样例", systemImage: "wand.and.stars")
-                }
-                .buttonStyle(.bordered)
                 .controlSize(.large)
             }
 
@@ -260,6 +252,10 @@ struct SteamSubscriptionsView: View {
     }
 }
 
+private final class SubCardHoverState: ObservableObject {
+    @Published var isHovered: Bool = false
+}
+
 private struct SteamWorkshopCard: View {
     let item: SteamWorkshopItem
     let isInstalled: Bool
@@ -271,6 +267,8 @@ private struct SteamWorkshopCard: View {
     let onRetry: () -> Void
     let onApply: () -> Void
     let onToggleSubscribe: () -> Void
+
+    @StateObject private var hoverState = SubCardHoverState()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -339,9 +337,18 @@ private struct SteamWorkshopCard: View {
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.35), lineWidth: 1)
+                .strokeBorder(
+                    hoverState.isHovered ? Color.accentColor.opacity(0.65) : Color(nsColor: .separatorColor).opacity(0.35),
+                    lineWidth: hoverState.isHovered ? 1.5 : 1
+                )
                 .allowsHitTesting(false)
         )
+        .shadow(color: .black.opacity(hoverState.isHovered ? 0.14 : 0.05), radius: hoverState.isHovered ? 8 : 3, y: hoverState.isHovered ? 3 : 1)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.14)) {
+                hoverState.isHovered = hovering
+            }
+        }
         .contextMenu {
             if isInstalled {
                 Button("立即应用", action: onApply)

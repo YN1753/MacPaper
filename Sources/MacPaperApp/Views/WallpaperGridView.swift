@@ -119,27 +119,6 @@ struct WallpaperGridView: View {
                         }
                     }
                     .buttonStyle(.bordered)
-
-                    Button {
-                        viewModel.generateSamples()
-                    } label: {
-                        if libraryStore.isGeneratingSamples {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("正在生成…")
-                        } else {
-                            Label("生成内置样例", systemImage: "wand.and.stars")
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(libraryStore.isGeneratingSamples)
-
-                    Button {
-                        viewModel.importViaPanel()
-                    } label: {
-                        Label("导入本地视频", systemImage: "square.and.arrow.down")
-                    }
-                    .buttonStyle(.bordered)
                 } else {
                     Button {
                         viewModel.presentSteamLogin()
@@ -147,30 +126,17 @@ struct WallpaperGridView: View {
                         Label("登录 Steam 获取我的订阅", systemImage: "person.badge.key.fill")
                     }
                     .buttonStyle(.borderedProminent)
-
-                    Button {
-                        viewModel.generateSamples()
-                    } label: {
-                        if libraryStore.isGeneratingSamples {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("正在生成…")
-                        } else {
-                            Label("生成内置样例", systemImage: "wand.and.stars")
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(libraryStore.isGeneratingSamples)
-
-                    Button {
-                        viewModel.importViaPanel()
-                    } label: {
-                        Label("导入本地文件/视频", systemImage: "square.and.arrow.down")
-                    }
-                    .buttonStyle(.bordered)
                 }
             }
             .padding(.top, 4)
+
+            if viewModel.searchText.isEmpty {
+                Button("导入本地视频或文件夹") {
+                    viewModel.importViaPanel()
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+            }
 
             if viewModel.searchText.isEmpty && libraryStore.wallpapers.isEmpty && !steamSession.isLoggedIn {
                 Text("零共享 Steam API Key，无需安装 Windows 或 DepotDownloader。登录后直接同步你账号下的 Wallpaper Engine (431960) 订阅。")
@@ -205,9 +171,9 @@ struct WallpaperGridView: View {
         if steamSession.isLoggedIn {
             let name = steamSession.accountName ?? "Steam 账号"
             let subCount = steamSession.subscriptions.count
-            return "已登录 \(name)，已同步 \(subCount) 个 Steam 订阅。前往「Steam 订阅」或「浏览创意工坊」下载壁纸，或先生成样例。"
+            return "已登录 \(name)，已同步 \(subCount) 个 Steam 订阅。前往「Steam 订阅」或「浏览创意工坊」下载壁纸。"
         }
-        return "登录你的 Steam 账号即可同步并下载 Wallpaper Engine 订阅，也可以先生成原生 Apple Silicon 样例或导入本地视频。"
+        return "登录你的 Steam 账号即可同步并下载 Wallpaper Engine 订阅，也可以直接导入本地视频。"
     }
 }
 
@@ -234,7 +200,7 @@ private struct WallpaperCardView: View {
                 AsyncThumbnailImage(url: item.previewURL, fallbackType: item.type)
                     .aspectRatio(16 / 9, contentMode: .fit)
                     .frame(maxWidth: .infinity)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                 VStack {
                     HStack(spacing: 6) {
@@ -285,7 +251,7 @@ private struct WallpaperCardView: View {
                 }
             }
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(
                         isSelected ? Color.accentColor : Color(nsColor: .separatorColor).opacity(hoverState.isHovered ? 0.7 : 0.35),
                         lineWidth: isSelected ? 2.5 : 1

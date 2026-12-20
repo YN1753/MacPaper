@@ -186,7 +186,6 @@ struct Wave3RegressionTests {
 
         let store = WallpaperLibraryStore(
             appSupportURL: tempDir,
-            steamRootURL: tempDir.appendingPathComponent("NoSteam", isDirectory: true),
             autoScanOnInit: false
         )
         #expect(store.favoriteIDs == ["workshop-123"])

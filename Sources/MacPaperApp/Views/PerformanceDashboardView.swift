@@ -65,12 +65,20 @@ struct PerformanceDashboardView: View {
                         ruleRow("使用电池供电", keyPath: \.onBatteryPower)
                         ruleRow("macOS 低电量模式", keyPath: \.onLowPowerMode)
                         ruleRow("屏幕休眠", keyPath: \.onScreenSleep)
+
+                        GridRow {
+                            Text("打开主窗口时暂停")
+                                .foregroundStyle(.secondary)
+                            Toggle("打开 MacPaper 主窗口时暂停桌面渲染", isOn: settingsBinding(\.pauseWhileWindowVisible))
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                        }
                     }
                     .padding(10)
                 }
 
                 GroupBox("系统状态信号") {
-                    HStack(spacing: 14) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 10)], alignment: .leading, spacing: 10) {
                         statusChip(
                             label: governor.isOnBattery ? "电池供电" : "交流电源",
                             symbol: governor.isOnBattery ? "battery.75percent" : "bolt.fill",
@@ -96,6 +104,8 @@ struct PerformanceDashboardView: View {
                 }
             }
             .padding(24)
+            .frame(maxWidth: 980)
+            .frame(maxWidth: .infinity)
         }
     }
 
@@ -250,9 +260,11 @@ struct PerformanceDashboardView: View {
                 .foregroundStyle(tint)
             Text(label)
                 .font(.caption.weight(.medium))
+                .lineLimit(1)
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 5)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(tint.opacity(0.12), in: Capsule())
     }
 

@@ -19,7 +19,8 @@ curl -fsSL https://raw.githubusercontent.com/YN1753/MacPage/main/scripts/install
 ## 应用内自动更新（GitHub Releases）
 
 MacPaper 内置纯 Swift 的 `AppUpdater`（无需 Sparkle 或第三方依赖）：
-- 启动后自动静默检查 `YN1753/MacPage` 最新 GitHub Release（每 6 小时最多检查一次，也可在「设置」中手动检查或关闭自动检查）。
+- 启动后自动静默检查 `YN1753/MacPage` 最新 GitHub Release（每 6 小时最多检查一次，也可在「设置 → 通用与更新」中关闭自动检查）。
+- 提供多处醒目的更新入口：**主界面顶部工具栏按钮**、**侧边栏底部版本 / 更新按钮**、**菜单栏弹出面板**以及**设置面板**；`v1.0.1` 及后续版本均通过 GitHub Releases 工作流自动构建发布。
 - 发现新版本后，应用内下载 `arm64.zip`，使用 `CryptoKit.SHA256` 校验 `digest` 或伴随 `.sha256` 文件，解压并验证 `CFBundleIdentifier` 与 `codesign --verify --deep --strict`。
 - 在替换当前 `.app` 前自动清除 `com.apple.quarantine` 扩展属性并通过独立替换脚本原子切换（失败自动回滚）后自动重启，因此通过应用内更新升级**无需手动执行 `xattr -cr`**。
 
@@ -33,7 +34,7 @@ MacPaper 内置纯 Swift 的 `AppUpdater`（无需 Sparkle 或第三方依赖）
 - **订阅与收藏自动同步**：登录后直接通过 Steam Protobuf RPC 同步你账号下 Wallpaper Engine（AppID `431960`）的创意工坊订阅与收藏列表，也支持按 ID 或创意工坊链接查询下载。
 - **原生 Steam CDN 多分块并发下载器**：支持最多 3 个壁纸并发 × 8 路分块工作线程、CDN 节点故障转移、**PKZIP Deflate（`zlib`）/ VZip LZMA1（`liblzma`）/ VZstd（`libzstd`）** 解压、AES-256 文件名解密、Adler-32 分块校验与断点续传，以及旧版 `file_url` 直链回退。
 - **开箱即用本地落盘**：所有下载内容原子写入并落盘至 `~/Library/Application Support/MacPaper/Workshop/431960/<workshopID>/`，完成后自动入库并交由 Apple Silicon 原生引擎渲染。
-- **辅助导入与可选 BYO Key**：仍保留本地 Steam Workshop 目录自动发现（`libraryfolders.vdf`）、外部/Windows/NAS 目录添加、视频/壁纸目录拖放导入、内置三类原生示例壁纸一键生成，以及可选个人 Steam Web API Key（仅存本机加密存储）。
+- **辅助本地导入**：仍保留外部/Windows/NAS 目录添加、视频/壁纸目录拖放导入以及内置三类原生示例壁纸生成（用于自检与快速体验）。
 
 ### Apple Silicon 原生渲染架构
 - **Metal 3 场景引擎（`MacPaperSceneEngine`）**
@@ -52,10 +53,10 @@ MacPaper 内置纯 Swift 的 `AppUpdater`（无需 Sparkle 或第三方依赖）
 ### 智能性能调度器与 macOS HIG 体验
 - **智能调度（`PerformanceGovernor`）**
   - 严格按优先级评估系统与屏幕状态：`屏幕休眠 > 全屏应用 > 最大化窗口覆盖 > 自身窗口可见（可选） > 低电量模式 > 电池供电 > 其他应用播放音频`。
-  - 对每个显示器独立输出状态（`Active` / `Muted` / `Eco 降帧` / `Paused`），全屏或休眠时直接停止渲染提交。
+  - 对每个显示器独立输出状态（`Active` / `Muted` / `Eco 降帧` / `Paused`），全屏或休眠时直接停止渲染提交；所有性能与智能暂停规则均集中配置于「性能监控」页面。
 - **原生桌面与界面体验**
   - 桌面壁纸窗口置于 `CGWindowLevelForKey(.desktopIconWindow) - 1`（严格位于系统壁纸/WindowManager 之上、Finder 桌面图标之下），支持多显示器独立绑定、热插拔适配与平滑淡入淡出切换。
-  - 遵循 macOS HIG 的三栏 `NavigationSplitView` 主界面，提供壁纸库筛选/搜索（`⌘F`）、拖放导入（`⌘I`）、刷新（`⌘⇧R`）、暂停/恢复（`⇧Space`）、检查器动态属性编辑、播放列表轮播（定时 / 唤醒 / 视频结束触发）、实时遥测仪表盘与常驻菜单栏控制（`MenuBarExtra`）。
+  - 遵循 macOS HIG 的三栏 `NavigationSplitView` 主界面，提供壁纸库筛选/搜索（`⌘F`）、拖放导入（`⌘I`）、刷新（`⌘⇧R`）、暂停/恢复（`⇧Space`）、检查器动态属性编辑、播放列表轮播（定时 / 唤醒 / 视频结束触发）、实时遥测与性能规则面板、精简双标签设置（`通用与更新`、`Steam 与存储`）以及常驻菜单栏控制（`MenuBarExtra`）。
   - 支持开机自启（`SMAppService.mainApp`）与可选桌面静态缩略图同步。
 
 ## 目录结构
@@ -67,7 +68,7 @@ MacPaper 内置纯 Swift 的 `AppUpdater`（无需 Sparkle 或第三方依赖）
 ├── .github/workflows/
 │   └── release.yml              # 推送 v* 标签自动测试、打包 arm64.zip/.sha256 并发布 Release
 ├── Sources/
-│   ├── MacPaperCore/            # 模型、project.json/VDF/本地加密存储、库管理、性能调度、遥测与 AppUpdater
+│   ├── MacPaperCore/            # 模型、project.json/本地加密存储、库管理、性能调度、遥测与 AppUpdater
 │   ├── MacPaperSteam/           # 纯 Swift Protobuf、Steam CM WebSocket、加密/解压、创意工坊与 CDN 下载器
 │   ├── MacPaperSceneEngine/     # LZ4、PKG、TEX、SceneDocument 与 Metal 3 渲染引擎
 │   ├── MacPaperRenderers/       # 桌面窗口、Video/Web/Scene 渲染器与多屏协调器

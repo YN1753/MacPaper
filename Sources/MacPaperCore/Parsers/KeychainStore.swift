@@ -3,10 +3,9 @@ import Darwin
 import Foundation
 import IOKit
 
-/// Stores optional user credentials locally using a silent, zero-prompt, machine-bound
+/// Stores user credentials locally using a silent, zero-prompt, machine-bound
 /// CryptoKit AES-256-GCM encrypted file store under `~/Library/Application Support/MacPaper/`:
-/// - Optional user-supplied Steam Web API Key (`steam_api_key.enc`)
-/// - Optional Steam account login session for native Workshop sync (`steam_session.enc`)
+/// - Steam account login session for native Workshop sync (`steam_session.enc`)
 ///
 /// Using encrypted owner-only (`0600`) files avoids macOS Keychain permission prompts
 /// on ad-hoc rebuilt binaries. MacPaper never bundles, embeds, or shares any Steam API key.
@@ -34,11 +33,9 @@ public final class KeychainStore: @unchecked Sendable {
     }
 
     public static let shared = KeychainStore()
-    public static let defaultAPIKeyAccount = "byo_steam_api_key"
     public static let defaultSteamSessionAccount = "steam_session"
 
     private let service: String
-    private let account: String
     private let steamSessionAccount: String
     private let storageDirectory: URL
     private let lock = NSLock()
@@ -54,37 +51,13 @@ public final class KeychainStore: @unchecked Sendable {
 
     public init(
         service: String = "com.macpaper.app",
-        account: String = defaultAPIKeyAccount,
         steamSessionAccount: String = defaultSteamSessionAccount,
         storageDirectory: URL? = nil
     ) {
         self.service = service
-        self.account = account
         self.steamSessionAccount = steamSessionAccount
         self.storageDirectory = (storageDirectory ?? Self.defaultStorageDirectory()).standardizedFileURL
         self.platformUUID = Self.readPlatformUUID()
-    }
-
-    public func readAPIKey() -> String? {
-        guard let data = readData(account: account) else {
-            return nil
-        }
-        let key = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (key?.isEmpty == false) ? key : nil
-    }
-
-    @discardableResult
-    public func saveAPIKey(_ key: String) -> Bool {
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            return deleteAPIKey()
-        }
-        return saveData(Data(trimmed.utf8), account: account)
-    }
-
-    @discardableResult
-    public func deleteAPIKey() -> Bool {
-        deleteData(account: account)
     }
 
     @discardableResult
@@ -107,9 +80,9 @@ public final class KeychainStore: @unchecked Sendable {
         deleteData(account: steamSessionAccount)
     }
 
-    // MARK: - Encrypted File Store
+    // MARK: - Generic Encrypted File Store
 
-    private func readData(account: String) -> Data? {
+    public func readData(account: String) -> Data? {
         lock.lock()
         defer { lock.unlock() }
 
@@ -130,7 +103,8 @@ public final class KeychainStore: @unchecked Sendable {
         }
     }
 
-    private func saveData(_ data: Data, account: String) -> Bool {
+    @discardableResult
+    public func saveData(_ data: Data, account: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
 
@@ -155,7 +129,8 @@ public final class KeychainStore: @unchecked Sendable {
         }
     }
 
-    private func deleteData(account: String) -> Bool {
+    @discardableResult
+    public func deleteData(account: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
 
@@ -199,8 +174,6 @@ public final class KeychainStore: @unchecked Sendable {
         switch account {
         case Self.defaultSteamSessionAccount:
             fileName = "steam_session.enc"
-        case Self.defaultAPIKeyAccount:
-            fileName = "steam_api_key.enc"
         default:
             let digest = SHA256.hash(data: Data("\(service):\(account)".utf8))
             let hex = digest.prefix(8).map { String(format: "%02x", $0) }.joined()

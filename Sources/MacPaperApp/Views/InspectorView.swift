@@ -12,7 +12,7 @@ struct InspectorView: View {
         Group {
             if let item = viewModel.selectedWallpaper {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 14) {
                         headerSection(for: item)
                         Divider()
                         displayControlsSection(for: item)
@@ -469,23 +469,6 @@ struct InspectorView: View {
                     Text(workshopID)
                         .font(.caption.monospaced())
                         .textSelection(.enabled)
-                }
-
-                if viewModel.hasConfiguredSteamKey {
-                    Button {
-                        viewModel.fetchOptionalSteamMetadata(for: item)
-                    } label: {
-                        if viewModel.isFetchingSteamMetadata {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("获取中…")
-                        } else {
-                            Label("刷新 Steam 元数据", systemImage: "arrow.triangle.2.circlepath")
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(viewModel.isFetchingSteamMetadata)
                 }
             }
 

@@ -113,7 +113,7 @@ struct MenuBarView: View {
                 }
             }
 
-            HStack {
+            HStack(spacing: 6) {
                 Button("打开 MacPaper") {
                     openWindow(id: "main")
                     onOpenMain()
@@ -123,14 +123,16 @@ struct MenuBarView: View {
                 .controlSize(.small)
 
                 Button {
+                    openWindow(id: "main")
+                    onOpenMain()
                     onCheckForUpdates()
                     NSApp.activate(ignoringOtherApps: true)
                 } label: {
-                    Image(systemName: "arrow.down.app")
+                    Label("检查更新", systemImage: "arrow.down.app")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .help("检查更新…")
+                .help("检查软件更新…")
 
                 Spacer()
 

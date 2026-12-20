@@ -113,7 +113,6 @@ public final class WallpaperLibraryStore: ObservableObject {
     public static let supportedVideoExtensions: Set<String> = ["mp4", "mov", "m4v", "webm", "mkv"]
 
     @Published public private(set) var wallpapers: [WallpaperItem] = []
-    @Published public private(set) var steamWorkshopRoots: [URL] = []
     @Published public private(set) var externalFolders: [URL] = []
     @Published public private(set) var isScanning: Bool = false
     @Published public private(set) var isGeneratingSamples: Bool = false
@@ -131,7 +130,6 @@ public final class WallpaperLibraryStore: ObservableObject {
     public let samplesDirectoryURL: URL
     public let workshopDirectoryURL: URL
     public let stateFileURL: URL
-    public let steamLocator: SteamLibraryLocator
 
     /// Optional hook plugged in by the app layer (`MacPaperSceneEngine.SampleSceneGenerator`)
     /// so `MacPaperCore` stays completely decoupled from Metal/SceneEngine.
@@ -143,12 +141,9 @@ public final class WallpaperLibraryStore: ObservableObject {
     private var pendingRescan = false
     private var debounceTask: Task<Void, Never>?
     private var saveDebounceTask: Task<Void, Never>?
-    private let customSteamRootURL: URL?
 
     public init(
         appSupportURL: URL? = nil,
-        steamRootURL: URL? = nil,
-        steamLocator: SteamLibraryLocator = SteamLibraryLocator(),
         sceneSampleBuilder: SampleWallpaperGenerator.SceneSampleBuilder? = nil,
         autoScanOnInit: Bool = false
     ) {
@@ -161,13 +156,10 @@ public final class WallpaperLibraryStore: ObservableObject {
         self.samplesDirectoryURL = resolvedAppSupport.appendingPathComponent("Samples", isDirectory: true).standardizedFileURL
         self.workshopDirectoryURL = resolvedAppSupport.appendingPathComponent("Workshop/431960", isDirectory: true).standardizedFileURL
         self.stateFileURL = resolvedAppSupport.appendingPathComponent("library_state.json").standardizedFileURL
-        self.steamLocator = steamLocator
-        self.customSteamRootURL = steamRootURL
         self.sceneSampleBuilder = sceneSampleBuilder
 
         ensureManagedDirectories()
         loadState()
-        refreshSteamRoots()
 
         if autoScanOnInit {
             Task { @MainActor [weak self] in
@@ -178,7 +170,7 @@ public final class WallpaperLibraryStore: ObservableObject {
     }
 
     public var allWatchedFolders: [URL] {
-        [workshopDirectoryURL] + steamWorkshopRoots + externalFolders + [importedDirectoryURL, samplesDirectoryURL]
+        [workshopDirectoryURL] + externalFolders + [importedDirectoryURL, samplesDirectoryURL]
     }
 
     public func isWorkshopItemInstalled(_ workshopID: String) -> Bool {
@@ -255,12 +247,7 @@ public final class WallpaperLibraryStore: ObservableObject {
         }.count
     }
 
-    // MARK: - Discovery & Concurrent Scanning
-
-    public func refreshSteamRoots() {
-        let root = customSteamRootURL ?? SteamLibraryLocator.defaultMacSteamRoot
-        steamWorkshopRoots = steamLocator.discoverLocalWorkshopDirectories(steamRoot: root)
-    }
+    // MARK: - Concurrent Scanning
 
     public func scanAllLibraries() async {
         if isScanning {
@@ -277,12 +264,8 @@ public final class WallpaperLibraryStore: ObservableObject {
         repeat {
             pendingRescan = false
             ensureManagedDirectories()
-            refreshSteamRoots()
 
             var scanTargets: [(URL, WallpaperSource)] = [(workshopDirectoryURL, .steamLocal)]
-            for url in steamWorkshopRoots {
-                scanTargets.append((url, .steamLocal))
-            }
             for url in externalFolders {
                 scanTargets.append((url, .externalFolder))
             }
@@ -460,7 +443,7 @@ public final class WallpaperLibraryStore: ObservableObject {
     @discardableResult
     public func addExternalFolder(_ url: URL) async -> Bool {
         let standardized = url.standardizedFileURL
-        guard SteamLibraryLocator.isValidWallpaperOrContainerFolder(standardized) else {
+        guard Self.isValidWallpaperOrContainerFolder(standardized) else {
             lastError = "Selected path is not a valid folder: \(standardized.path)"
             return false
         }
@@ -470,6 +453,39 @@ public final class WallpaperLibraryStore: ObservableObject {
         }
         await scanAllLibraries()
         return true
+    }
+
+    private static func isValidWallpaperOrContainerFolder(_ url: URL) -> Bool {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
+            return false
+        }
+        if fm.fileExists(atPath: url.appendingPathComponent("project.json").path) {
+            return true
+        }
+        guard let children = try? fm.contentsOfDirectory(
+            at: url,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return false
+        }
+        return children.contains { child in
+            if fm.fileExists(atPath: child.appendingPathComponent("project.json").path) {
+                return true
+            }
+            guard let nested = try? fm.contentsOfDirectory(
+                at: child,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                return false
+            }
+            return nested.contains { sub in
+                fm.fileExists(atPath: sub.appendingPathComponent("project.json").path)
+            }
+        }
     }
 
     public func removeExternalFolder(_ url: URL) async {
@@ -723,24 +739,6 @@ public final class WallpaperLibraryStore: ObservableObject {
 
     public func isWebWallpaperTrusted(_ wallpaperID: String) -> Bool {
         performanceSettings.trustedWebWallpaperIDs.contains(wallpaperID)
-    }
-
-    public func applySteamMetadata(_ metadataByID: [String: SteamWorkshopMetadata]) {
-        var updated = wallpapers
-        for idx in updated.indices {
-            guard let workshopID = updated[idx].workshopID,
-                  let meta = metadataByID[workshopID] else { continue }
-            if let title = meta.title, !title.isEmpty {
-                updated[idx].title = title
-            }
-            if let desc = meta.descriptionText, !desc.isEmpty {
-                updated[idx].descriptionText = desc
-            }
-            if !meta.tags.isEmpty {
-                updated[idx].tags = meta.tags
-            }
-        }
-        wallpapers = updated
     }
 
     // MARK: - Persistence
