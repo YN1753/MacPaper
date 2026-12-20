@@ -1,0 +1,21 @@
+# Swift Package Manager & Build
+.build/
+.swiftpm/
+dist/
+*.xcodeproj/
+*.xcworkspace/
+
+# macOS
+.DS_Store
+*.swp
+*~
+
+# Secrets (never commit any API keys)
+.secrets/
+*.env
+*.enc
+
+# Logs, test artifacts & temp dirs
+*.log
+*.xcresult
+.tmp/
