@@ -113,7 +113,6 @@ public final class MacPaperSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 
     /// Strict path-traversal validation helper using standardized + symlink-resolved containment.
-    /// Allows legitimate relative `../` segments so long as the final resolved target remains strictly inside `rootURL`.
     public func resolveSafeFileURL(for requestURL: URL) -> URL? {
         guard requestURL.scheme?.lowercased() == "macpaper",
               requestURL.host?.lowercased() == "local" else {
@@ -127,7 +126,6 @@ public final class MacPaperSchemeHandler: NSObject, WKURLSchemeHandler {
             return nil
         }
 
-        // Normalize Windows-style backslashes before resolving path segments.
         let slashNormalized = decodedPath.replacingOccurrences(of: "\\", with: "/")
         let rawSegments = slashNormalized.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
         guard let firstSegment = rawSegments.first, firstSegment == encodedID else {
@@ -287,6 +285,8 @@ public final class MacPaperSchemeHandler: NSObject, WKURLSchemeHandler {
 public final class WebWallpaperRenderer: NSObject, WallpaperRenderer, WKNavigationDelegate {
     public let view: NSView
     public var onLoadFailed: ((String) -> Void)?
+    public var onReadyForDisplay: (() -> Void)?
+    public private(set) var isReadyForDisplay: Bool = false
 
     private let webView: WKWebView
     private let schemeHandler: MacPaperSchemeHandler
@@ -307,12 +307,13 @@ public final class WebWallpaperRenderer: NSObject, WallpaperRenderer, WKNavigati
 
     private var pendingProperties: [String: WallpaperPropertyValue] = [:]
     private var lastMouseDispatchTime: CFTimeInterval = 0
+    private var lastDispatchedMousePX: CGPoint?
     private var cachedSnapshot: NSImage?
     private var isSnapshotInFlight: Bool = false
 
     public var currentFPS: Double {
         guard !isPaused, !isTornDown, isPageLoaded else { return 0 }
-        return Double(max(1, fpsLimit > 0 ? fpsLimit : 60))
+        return Double(max(1, fpsLimit > 0 ? min(fpsLimit, 60) : 60))
     }
 
     public init(
@@ -324,7 +325,8 @@ public final class WebWallpaperRenderer: NSObject, WallpaperRenderer, WKNavigati
         muted: Bool = true,
         paused: Bool = false,
         playbackRate: Double = 1.0,
-        fpsLimit: Int = 60
+        fpsLimit: Int = 60,
+        initialSize: CGSize = CGSize(width: 1280, height: 720)
     ) {
         let resolvedRoot = directoryURL.standardizedFileURL.resolvingSymlinksInPath()
         let resolvedEntry = entryFileURL.standardizedFileURL.resolvingSymlinksInPath()
@@ -355,13 +357,16 @@ public final class WebWallpaperRenderer: NSObject, WallpaperRenderer, WKNavigati
         userContent.addUserScript(prelude)
         config.userContentController = userContent
 
-        let web = WKWebView(frame: .zero, configuration: config)
+        let safeSize = CGSize(width: max(1, initialSize.width), height: max(1, initialSize.height))
+        let web = WKWebView(frame: NSRect(origin: .zero, size: safeSize), configuration: config)
         web.setValue(false, forKey: "drawsBackground")
         web.allowsBackForwardNavigationGestures = false
         web.allowsMagnification = false
         web.wantsLayer = true
         web.layer?.isOpaque = true
         web.layer?.backgroundColor = NSColor.black.cgColor
+        web.layer?.shouldRasterize = false
+        web.layer?.drawsAsynchronously = false
         self.webView = web
         self.view = web
 
@@ -449,15 +454,23 @@ public final class WebWallpaperRenderer: NSObject, WallpaperRenderer, WKNavigati
 
     public func updateMouseLocation(normalized point: CGPoint) {
         guard !isPaused, isPageLoaded, !isTornDown else { return }
+        // Cap WebContent IPC mouse events to <= 30 Hz and skip sub-pixel jitter.
         let now = CACurrentMediaTime()
-        let minInterval: CFTimeInterval = fpsLimit > 0 ? max(1.0 / 60.0, 1.0 / Double(fpsLimit)) : (1.0 / 60.0)
+        let minInterval: CFTimeInterval = max(1.0 / 30.0, fpsLimit > 0 ? (1.0 / Double(fpsLimit)) : (1.0 / 30.0))
         guard now - lastMouseDispatchTime >= minInterval else { return }
-        lastMouseDispatchTime = now
 
         let width = max(1.0, Double(webView.bounds.width))
         let height = max(1.0, Double(webView.bounds.height))
         let x = min(max(Double(point.x), 0.0), 1.0) * width
         let y = (1.0 - min(max(Double(point.y), 0.0), 1.0)) * height
+
+        if let prev = lastDispatchedMousePX,
+           abs(prev.x - x) < 1.0 && abs(prev.y - y) < 1.0 {
+            return
+        }
+
+        lastMouseDispatchTime = now
+        lastDispatchedMousePX = CGPoint(x: x, y: y)
 
         evaluateJS(String(
             format: "window.__macpaperDispatchMouse && window.__macpaperDispatchMouse(%.2f, %.2f);",
@@ -506,7 +519,9 @@ public final class WebWallpaperRenderer: NSObject, WallpaperRenderer, WKNavigati
         guard !isTornDown else { return }
         isTornDown = true
         isPageLoaded = false
+        isReadyForDisplay = false
         onLoadFailed = nil
+        onReadyForDisplay = nil
         schemeHandler.cancelAllTasks()
         webView.stopLoading()
         webView.navigationDelegate = nil
@@ -532,6 +547,12 @@ public final class WebWallpaperRenderer: NSObject, WallpaperRenderer, WKNavigati
         setFillMode(fillMode)
         applyColorFilterJS()
         setPaused(isPaused)
+        if !isReadyForDisplay {
+            isReadyForDisplay = true
+            let cb = onReadyForDisplay
+            onReadyForDisplay = nil
+            cb?()
+        }
     }
 
     public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -551,6 +572,7 @@ public final class WebWallpaperRenderer: NSObject, WallpaperRenderer, WKNavigati
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard !isTornDown else { return }
         isPageLoaded = false
+        isReadyForDisplay = false
         if !didAttemptCrashReload {
             didAttemptCrashReload = true
             webView.reload()
@@ -656,7 +678,6 @@ public final class WebWallpaperRenderer: NSObject, WallpaperRenderer, WKNavigati
             var nativeCancelRAF = window.cancelAnimationFrame ? window.cancelAnimationFrame.bind(window) : null;
             var nextFakeRAFID = 1;
             var pendingRAFs = new Map();
-            var activeNativeMap = new Map();
 
             if (nativeRAF) {
                 window.requestAnimationFrame = function(callback) {
@@ -665,9 +686,7 @@ public final class WebWallpaperRenderer: NSObject, WallpaperRenderer, WKNavigati
                         pendingRAFs.set(id, callback);
                         return id;
                     }
-                    var nativeId = nativeRAF(callback);
-                    activeNativeMap.set(nativeId, nativeId);
-                    return nativeId;
+                    return nativeRAF(callback);
                 };
             }
             if (nativeCancelRAF) {
@@ -676,7 +695,6 @@ public final class WebWallpaperRenderer: NSObject, WallpaperRenderer, WKNavigati
                         pendingRAFs.delete(id);
                         return;
                     }
-                    activeNativeMap.delete(id);
                     nativeCancelRAF(id);
                 };
             }

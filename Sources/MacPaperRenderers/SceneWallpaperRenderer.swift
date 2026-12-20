@@ -5,6 +5,7 @@ import MacPaperCore
 import MacPaperSceneEngine
 import Metal
 import MetalKit
+import QuartzCore
 
 public enum SceneWallpaperRendererError: Error, LocalizedError, Sendable {
     case emptyScene(String)
@@ -22,6 +23,8 @@ public final class SceneWallpaperRenderer: NSObject, WallpaperRenderer {
     public let view: NSView
     public let mtkView: MTKView
     public let metalRenderer: MetalSceneRenderer
+    public var isReadyForDisplay: Bool { !isTornDown && metalRenderer.hasRenderableContent }
+    public var onReadyForDisplay: (() -> Void)?
 
     private var lastKnownSize: CGSize
     private var lastKnownScale: CGFloat
@@ -54,15 +57,11 @@ public final class SceneWallpaperRenderer: NSObject, WallpaperRenderer {
 
         let resolvedSize = CGSize(width: max(1, initialSize.width), height: max(1, initialSize.height))
         let resolvedScale = max(1.0, backingScaleFactor)
-        let metalView = MTKView(frame: NSRect(origin: .zero, size: resolvedSize), device: renderer.device)
-        metalView.wantsLayer = true
-        metalView.autoResizeDrawable = true
-        metalView.layer?.isOpaque = true
-        metalView.layer?.backgroundColor = NSColor.black.cgColor
-        metalView.layer?.contentsScale = resolvedScale
-        metalView.drawableSize = CGSize(
-            width: resolvedSize.width * resolvedScale,
-            height: resolvedSize.height * resolvedScale
+        let metalView = Self.makeConfiguredMTKView(
+            device: renderer.device,
+            size: resolvedSize,
+            scale: resolvedScale,
+            fpsLimit: fpsLimit
         )
 
         self.metalRenderer = renderer
@@ -74,6 +73,9 @@ public final class SceneWallpaperRenderer: NSObject, WallpaperRenderer {
         super.init()
 
         renderer.attach(to: metalView)
+        // Keep manual drawable sizing authoritative so autoResizeDrawable never fights bind(to:).
+        metalView.autoResizeDrawable = false
+        Self.applyDrawableConfiguration(to: metalView, size: resolvedSize, scale: resolvedScale, fpsLimit: fpsLimit)
         renderer.updateDrawableScale(resolvedScale, size: resolvedSize)
         renderer.setFillMode(fillMode)
         renderer.setFPSLimit(fpsLimit > 0 ? fpsLimit : 60)
@@ -107,15 +109,11 @@ public final class SceneWallpaperRenderer: NSObject, WallpaperRenderer {
 
         let resolvedSize = CGSize(width: max(1, initialSize.width), height: max(1, initialSize.height))
         let resolvedScale = max(1.0, backingScaleFactor)
-        let metalView = MTKView(frame: NSRect(origin: .zero, size: resolvedSize), device: device)
-        metalView.wantsLayer = true
-        metalView.autoResizeDrawable = true
-        metalView.layer?.isOpaque = true
-        metalView.layer?.backgroundColor = NSColor.black.cgColor
-        metalView.layer?.contentsScale = resolvedScale
-        metalView.drawableSize = CGSize(
-            width: resolvedSize.width * resolvedScale,
-            height: resolvedSize.height * resolvedScale
+        let metalView = Self.makeConfiguredMTKView(
+            device: device,
+            size: resolvedSize,
+            scale: resolvedScale,
+            fpsLimit: fpsLimit
         )
 
         self.metalRenderer = renderer
@@ -127,6 +125,8 @@ public final class SceneWallpaperRenderer: NSObject, WallpaperRenderer {
         super.init()
 
         renderer.attach(to: metalView)
+        metalView.autoResizeDrawable = false
+        Self.applyDrawableConfiguration(to: metalView, size: resolvedSize, scale: resolvedScale, fpsLimit: fpsLimit)
         renderer.updateDrawableScale(resolvedScale, size: resolvedSize)
         renderer.setFillMode(fillMode)
         renderer.setFPSLimit(fpsLimit > 0 ? fpsLimit : 60)
@@ -139,12 +139,16 @@ public final class SceneWallpaperRenderer: NSObject, WallpaperRenderer {
         guard !isTornDown else { return }
         let resolvedScale = max(1.0, scale)
         let resolvedSize = CGSize(width: max(1, size.width), height: max(1, size.height))
+        let changed = abs(lastKnownScale - resolvedScale) > 0.001 || lastKnownSize != resolvedSize
         lastKnownScale = resolvedScale
         lastKnownSize = resolvedSize
-        mtkView.layer?.contentsScale = resolvedScale
-        mtkView.drawableSize = CGSize(
-            width: resolvedSize.width * resolvedScale,
-            height: resolvedSize.height * resolvedScale
+        guard changed else { return }
+
+        Self.applyDrawableConfiguration(
+            to: mtkView,
+            size: resolvedSize,
+            scale: resolvedScale,
+            fpsLimit: max(1, mtkView.preferredFramesPerSecond)
         )
         metalRenderer.updateDrawableScale(resolvedScale, size: resolvedSize)
     }
@@ -156,6 +160,12 @@ public final class SceneWallpaperRenderer: NSObject, WallpaperRenderer {
 
     public func setFPSLimit(_ fps: Int) {
         guard !isTornDown, fps > 0 else { return }
+        if let metalLayer = mtkView.layer as? CAMetalLayer {
+            let desiredDrawables = (fps <= 30) ? 2 : 3
+            if metalLayer.maximumDrawableCount != desiredDrawables {
+                metalLayer.maximumDrawableCount = desiredDrawables
+            }
+        }
         metalRenderer.setFPSLimit(fps)
     }
 
@@ -208,6 +218,54 @@ public final class SceneWallpaperRenderer: NSObject, WallpaperRenderer {
     public func teardown() {
         guard !isTornDown else { return }
         isTornDown = true
+        onReadyForDisplay = nil
         metalRenderer.teardown()
+    }
+
+    private static func makeConfiguredMTKView(
+        device: MTLDevice,
+        size: CGSize,
+        scale: CGFloat,
+        fpsLimit: Int
+    ) -> MTKView {
+        let metalView = MTKView(frame: NSRect(origin: .zero, size: size), device: device)
+        metalView.wantsLayer = true
+        metalView.autoResizeDrawable = false
+        applyDrawableConfiguration(to: metalView, size: size, scale: scale, fpsLimit: fpsLimit)
+        return metalView
+    }
+
+    private static func applyDrawableConfiguration(
+        to metalView: MTKView,
+        size: CGSize,
+        scale: CGFloat,
+        fpsLimit: Int
+    ) {
+        let drawableSize = CGSize(
+            width: max(1, (size.width * scale).rounded()),
+            height: max(1, (size.height * scale).rounded())
+        )
+        if metalView.drawableSize != drawableSize {
+            metalView.drawableSize = drawableSize
+        }
+        if let metalLayer = metalView.layer as? CAMetalLayer {
+            metalLayer.isOpaque = true
+            metalLayer.backgroundColor = NSColor.black.cgColor
+            metalLayer.contentsScale = scale
+            metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+            metalLayer.presentsWithTransaction = false
+            metalLayer.shouldRasterize = false
+            metalLayer.drawsAsynchronously = false
+            let desiredDrawables = (fpsLimit > 0 && fpsLimit <= 30) ? 2 : 3
+            if metalLayer.maximumDrawableCount != desiredDrawables {
+                metalLayer.maximumDrawableCount = desiredDrawables
+            }
+        } else {
+            metalView.layer?.isOpaque = true
+            metalView.layer?.backgroundColor = NSColor.black.cgColor
+            metalView.layer?.contentsScale = scale
+            metalView.layer?.shouldRasterize = false
+            metalView.layer?.drawsAsynchronously = false
+        }
     }
 }

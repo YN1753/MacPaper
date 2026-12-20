@@ -10,7 +10,7 @@ import Metal
 import simd
 
 /// Cached GPU texture paired with original `.tex` metadata for padding UV scaling,
-/// sampler flags, and animated sprite sheet frame selection.
+/// sampler flags, premultiplied alpha status, and animated sprite sheet frame selection.
 public struct CachedTextureInfo {
     public let texture: MTLTexture
     public let textureWidth: Int
@@ -19,6 +19,7 @@ public struct CachedTextureInfo {
     public let imageHeight: Int
     public let flags: TEXFlags
     public let spriteSheet: TEXSpriteSheet?
+    public let isPremultiplied: Bool
     public let uvScale: SIMD2<Float>
 
     public init(
@@ -28,7 +29,8 @@ public struct CachedTextureInfo {
         imageWidth: Int,
         imageHeight: Int,
         flags: TEXFlags = [],
-        spriteSheet: TEXSpriteSheet? = nil
+        spriteSheet: TEXSpriteSheet? = nil,
+        isPremultiplied: Bool = false
     ) {
         self.texture = texture
         self.textureWidth = textureWidth
@@ -37,6 +39,7 @@ public struct CachedTextureInfo {
         self.imageHeight = imageHeight
         self.flags = flags
         self.spriteSheet = spriteSheet
+        self.isPremultiplied = isPremultiplied
         let sx = (textureWidth > 0 && imageWidth > 0 && imageWidth < textureWidth)
             ? Float(imageWidth) / Float(textureWidth)
             : 1.0
@@ -48,35 +51,74 @@ public struct CachedTextureInfo {
 }
 
 /// Manages looping embedded scene background music (`sounds/*` inside `scene.pkg`).
-public final class SceneAudioPlayer {
-    private let player: AVAudioPlayer
+/// Writes large temp audio files asynchronously off the main thread.
+public final class SceneAudioPlayer: @unchecked Sendable {
+    private var player: AVAudioPlayer?
     private let baseVolume: Float
+    private let loop: Bool
     private let startSilent: Bool
+    private let lock = NSLock()
     private var tempFileURL: URL?
+    private var lastMasterVolume: Double = 0
+    private var lastMuted: Bool = true
+    private var lastPaused: Bool = true
+    private var isTornDown: Bool = false
 
     public init?(data: Data, fileExtension: String, volume: Float = 1.0, loop: Bool = true, startSilent: Bool = false) {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MacPaperSceneAudioCache", isDirectory: true)
-        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        guard !data.isEmpty else { return nil }
+        self.baseVolume = min(max(volume, 0), 1)
+        self.loop = loop
+        self.startSilent = startSilent
+
         let ext = fileExtension.isEmpty ? "mp3" : fileExtension
-        let url = tempDir.appendingPathComponent("\(UUID().uuidString).\(ext)")
-        do {
-            try data.write(to: url, options: .atomic)
-            let p = try AVAudioPlayer(contentsOf: url)
-            p.numberOfLoops = loop ? -1 : 0
-            p.volume = 0
-            p.prepareToPlay()
-            self.player = p
-            self.baseVolume = min(max(volume, 0), 1)
-            self.startSilent = startSilent
-            self.tempFileURL = url
-        } catch {
-            try? FileManager.default.removeItem(at: url)
-            return nil
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("MacPaperSceneAudioCache", isDirectory: true)
+            try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            let url = tempDir.appendingPathComponent("\(UUID().uuidString).\(ext)")
+            do {
+                try data.write(to: url, options: .atomic)
+                let p = try AVAudioPlayer(contentsOf: url)
+                p.numberOfLoops = loop ? -1 : 0
+                p.volume = 0
+                p.prepareToPlay()
+
+                guard let self else {
+                    try? FileManager.default.removeItem(at: url)
+                    return
+                }
+                self.lock.lock()
+                if self.isTornDown {
+                    self.lock.unlock()
+                    try? FileManager.default.removeItem(at: url)
+                    return
+                }
+                self.tempFileURL = url
+                self.player = p
+                let mv = self.lastMasterVolume
+                let muted = self.lastMuted
+                let paused = self.lastPaused
+                self.lock.unlock()
+                self.applyAudioState(player: p, masterVolume: mv, muted: muted, paused: paused)
+            } catch {
+                try? FileManager.default.removeItem(at: url)
+            }
         }
     }
 
     public func updateAudio(masterVolume: Double, muted: Bool, paused: Bool) {
+        lock.lock()
+        lastMasterVolume = masterVolume
+        lastMuted = muted
+        lastPaused = paused
+        let currentPlayer = player
+        let torn = isTornDown
+        lock.unlock()
+        guard !torn, let currentPlayer else { return }
+        applyAudioState(player: currentPlayer, masterVolume: masterVolume, muted: muted, paused: paused)
+    }
+
+    private func applyAudioState(player: AVAudioPlayer, masterVolume: Double, muted: Bool, paused: Bool) {
         let effective = (muted || startSilent) ? Float(0) : Float(min(max(masterVolume, 0), 1)) * baseVolume
         player.volume = effective
         if paused || muted {
@@ -87,10 +129,18 @@ public final class SceneAudioPlayer {
     }
 
     public func teardown() {
-        player.stop()
-        if let url = tempFileURL {
-            try? FileManager.default.removeItem(at: url)
-            tempFileURL = nil
+        lock.lock()
+        isTornDown = true
+        let currentPlayer = player
+        let url = tempFileURL
+        player = nil
+        tempFileURL = nil
+        lock.unlock()
+        currentPlayer?.stop()
+        if let url {
+            DispatchQueue.global(qos: .utility).async {
+                try? FileManager.default.removeItem(at: url)
+            }
         }
     }
 
@@ -214,7 +264,10 @@ public final class TextureCache {
     public let device: MTLDevice
     public let fallbackWhiteTexture: MTLTexture?
     public let defaultParticleTexture: MTLTexture?
+    public let flareParticleTexture: MTLTexture?
+    public let streakParticleTexture: MTLTexture?
 
+    private let blitQueue: MTLCommandQueue?
     private let lock = NSLock()
     private var staticTextures: [String: CachedTextureInfo] = [:]
     private var videoTextures: [String: DynamicVideoTexture] = [:]
@@ -222,8 +275,23 @@ public final class TextureCache {
 
     public init(device: MTLDevice) {
         self.device = device
+        self.blitQueue = device.makeCommandQueue()
         self.fallbackWhiteTexture = Self.makeSolidTexture(device: device, r: 255, g: 255, b: 255, a: 255)
         self.defaultParticleTexture = Self.makeRadialGlowTexture(device: device, size: 64)
+        self.flareParticleTexture = Self.makeStarFlareTexture(device: device, size: 64)
+        self.streakParticleTexture = Self.makeStreakTexture(device: device, width: 96, height: 24)
+    }
+
+    /// Selects a crisp procedural fallback sprite keyed on Wallpaper Engine built-in particle texture names.
+    public func proceduralParticleTexture(for name: String?) -> MTLTexture? {
+        guard let lower = name?.lowercased() else { return defaultParticleTexture }
+        if lower.contains("flare") || lower.contains("sparkle") {
+            return flareParticleTexture ?? defaultParticleTexture
+        }
+        if lower.contains("drop") || lower.contains("trail") || lower.contains("streak") || lower.contains("star") {
+            return streakParticleTexture ?? defaultParticleTexture
+        }
+        return defaultParticleTexture
     }
 
     public func texture(forPath path: String, in document: SceneDocument) -> MTLTexture? {
@@ -267,6 +335,11 @@ public final class TextureCache {
                             let actualTexH = metalTex.height
                             let effectiveImgW = (texImage.imageWidth > 0 && texImage.imageWidth <= actualTexW) ? texImage.imageWidth : actualTexW
                             let effectiveImgH = (texImage.imageHeight > 0 && texImage.imageHeight <= actualTexH) ? texImage.imageHeight : actualTexH
+                            let isPremult: Bool
+                            switch texImage.payloadKind {
+                            case .png, .jpeg, .bmp, .gif, .webp: isPremult = true
+                            default: isPremult = false
+                            }
                             let info = CachedTextureInfo(
                                 texture: metalTex,
                                 textureWidth: actualTexW,
@@ -274,7 +347,8 @@ public final class TextureCache {
                                 imageWidth: effectiveImgW,
                                 imageHeight: effectiveImgH,
                                 flags: texImage.flags,
-                                spriteSheet: texImage.spriteSheet
+                                spriteSheet: texImage.spriteSheet,
+                                isPremultiplied: isPremult
                             )
                             lock.lock()
                             staticTextures[normalizedKey] = info
@@ -298,7 +372,8 @@ public final class TextureCache {
                         textureHeight: metalTex.height,
                         imageWidth: metalTex.width,
                         imageHeight: metalTex.height,
-                        flags: .clampUVs
+                        flags: .clampUVs,
+                        isPremultiplied: true
                     )
                     lock.lock()
                     staticTextures[normalizedKey] = info
@@ -324,63 +399,17 @@ public final class TextureCache {
             break
         }
 
+        let mips = texImage.images.first?.mipmaps ?? []
         let width = max(1, mip.width)
         let height = max(1, mip.height)
 
         switch texImage.format {
         case .rgba8888:
-            let expected = width * height * 4
-            guard mip.data.count >= expected else { return nil }
-            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false)
-            desc.storageMode = .shared
-            desc.usage = [.shaderRead]
-            guard let texture = device.makeTexture(descriptor: desc) else { return nil }
-            mip.data.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                texture.replace(
-                    region: MTLRegionMake2D(0, 0, width, height),
-                    mipmapLevel: 0,
-                    withBytes: base,
-                    bytesPerRow: width * 4
-                )
-            }
-            return texture
-
+            return uploadUncompressedMipmaps(mips: mips, pixelFormat: .rgba8Unorm, bytesPerPixel: 4)
         case .rg88:
-            let expected = width * height * 2
-            guard mip.data.count >= expected else { return nil }
-            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg8Unorm, width: width, height: height, mipmapped: false)
-            desc.storageMode = .shared
-            desc.usage = [.shaderRead]
-            guard let texture = device.makeTexture(descriptor: desc) else { return nil }
-            mip.data.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                texture.replace(
-                    region: MTLRegionMake2D(0, 0, width, height),
-                    mipmapLevel: 0,
-                    withBytes: base,
-                    bytesPerRow: width * 2
-                )
-            }
-            return texture
-
+            return uploadUncompressedMipmaps(mips: mips, pixelFormat: .rg8Unorm, bytesPerPixel: 2)
         case .r8:
-            let expected = width * height
-            guard mip.data.count >= expected else { return nil }
-            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: width, height: height, mipmapped: false)
-            desc.storageMode = .shared
-            desc.usage = [.shaderRead]
-            guard let texture = device.makeTexture(descriptor: desc) else { return nil }
-            mip.data.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                texture.replace(
-                    region: MTLRegionMake2D(0, 0, width, height),
-                    mipmapLevel: 0,
-                    withBytes: base,
-                    bytesPerRow: width
-                )
-            }
-            return texture
+            return uploadUncompressedMipmaps(mips: mips, pixelFormat: .r8Unorm, bytesPerPixel: 1)
 
         case .dxt1, .dxt3, .dxt5:
             let blockSize = (texImage.format == .dxt1) ? 8 : 16
@@ -400,18 +429,45 @@ public final class TextureCache {
                 }
                 let alignedW = max(4, blocksWide * 4)
                 let alignedH = max(4, blocksHigh * 4)
-                let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pixelFormat, width: alignedW, height: alignedH, mipmapped: false)
+
+                // Collect consecutive valid precomputed mip levels
+                var validMips: [(mip: TEXMipmap, w: Int, h: Int, bpr: Int)] = []
+                var expectedW = alignedW
+                var expectedH = alignedH
+                for (level, m) in mips.enumerated() {
+                    let mw = max(4, ((max(1, m.width) + 3) / 4) * 4)
+                    let mh = max(4, ((max(1, m.height) + 3) / 4) * 4)
+                    if level > 0 && (mw != expectedW || mh != expectedH) { break }
+                    let bw = max(1, mw / 4)
+                    let bh = max(1, mh / 4)
+                    let bpr = bw * blockSize
+                    guard m.data.count >= bpr * bh else { break }
+                    validMips.append((m, mw, mh, bpr))
+                    expectedW = max(4, ((max(1, m.width / 2) + 3) / 4) * 4)
+                    expectedH = max(4, ((max(1, m.height / 2) + 3) / 4) * 4)
+                }
+                guard !validMips.isEmpty else { return nil }
+
+                let desc = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: pixelFormat,
+                    width: validMips[0].w,
+                    height: validMips[0].h,
+                    mipmapped: validMips.count > 1
+                )
+                desc.mipmapLevelCount = validMips.count
                 desc.storageMode = .shared
                 desc.usage = [.shaderRead]
                 guard let texture = device.makeTexture(descriptor: desc) else { return nil }
-                mip.data.withUnsafeBytes { raw in
-                    guard let base = raw.baseAddress else { return }
-                    texture.replace(
-                        region: MTLRegionMake2D(0, 0, alignedW, alignedH),
-                        mipmapLevel: 0,
-                        withBytes: base,
-                        bytesPerRow: bytesPerRow
-                    )
+                for (level, entry) in validMips.enumerated() {
+                    entry.mip.data.withUnsafeBytes { raw in
+                        guard let base = raw.baseAddress else { return }
+                        texture.replace(
+                            region: MTLRegionMake2D(0, 0, entry.w, entry.h),
+                            mipmapLevel: level,
+                            withBytes: base,
+                            bytesPerRow: entry.bpr
+                        )
+                    }
                 }
                 return texture
             }
@@ -421,6 +477,73 @@ public final class TextureCache {
         case .unknown:
             return nil
         }
+    }
+
+    private func uploadUncompressedMipmaps(
+        mips: [TEXMipmap],
+        pixelFormat: MTLPixelFormat,
+        bytesPerPixel: Int
+    ) -> MTLTexture? {
+        guard let first = mips.first else { return nil }
+        let baseW = max(1, first.width)
+        let baseH = max(1, first.height)
+        guard first.data.count >= baseW * baseH * bytesPerPixel else { return nil }
+
+        var validMips: [(mip: TEXMipmap, w: Int, h: Int)] = []
+        var expectedW = baseW
+        var expectedH = baseH
+        for (level, m) in mips.enumerated() {
+            let mw = max(1, m.width)
+            let mh = max(1, m.height)
+            if level > 0 && (mw != expectedW || mh != expectedH) { break }
+            guard m.data.count >= mw * mh * bytesPerPixel else { break }
+            validMips.append((m, mw, mh))
+            if mw == 1 && mh == 1 { break }
+            expectedW = max(1, mw / 2)
+            expectedH = max(1, mh / 2)
+        }
+        guard !validMips.isEmpty else { return nil }
+
+        let canGenerate = (validMips.count == 1) && (baseW > 1 || baseH > 1)
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: pixelFormat,
+            width: baseW,
+            height: baseH,
+            mipmapped: validMips.count > 1 || canGenerate
+        )
+        if validMips.count > 1 {
+            desc.mipmapLevelCount = validMips.count
+        }
+        desc.storageMode = .shared
+        desc.usage = [.shaderRead]
+        guard let texture = device.makeTexture(descriptor: desc) else { return nil }
+        for (level, entry) in validMips.enumerated() {
+            entry.mip.data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                texture.replace(
+                    region: MTLRegionMake2D(0, 0, entry.w, entry.h),
+                    mipmapLevel: level,
+                    withBytes: base,
+                    bytesPerRow: entry.w * bytesPerPixel
+                )
+            }
+        }
+        if canGenerate {
+            generateMipmapsIfPossible(for: texture)
+        }
+        return texture
+    }
+
+    private func generateMipmapsIfPossible(for texture: MTLTexture) {
+        guard texture.mipmapLevelCount > 1,
+              let cmdBuf = blitQueue?.makeCommandBuffer(),
+              let blit = cmdBuf.makeBlitCommandEncoder() else {
+            return
+        }
+        blit.generateMipmaps(for: texture)
+        blit.endEncoding()
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
     }
 
     public func uploadEncodedImage(data: Data) -> MTLTexture? {
@@ -457,7 +580,8 @@ public final class TextureCache {
 
         guard success else { return nil }
 
-        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false)
+        let wantsMipmaps = width > 1 || height > 1
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: wantsMipmaps)
         desc.storageMode = .shared
         desc.usage = [.shaderRead]
         guard let texture = device.makeTexture(descriptor: desc) else { return nil }
@@ -469,6 +593,9 @@ public final class TextureCache {
                 withBytes: base,
                 bytesPerRow: bytesPerRow
             )
+        }
+        if wantsMipmaps {
+            generateMipmapsIfPossible(for: texture)
         }
         return texture
     }
@@ -647,6 +774,67 @@ public final class TextureCache {
         pixels.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             tex.replace(region: MTLRegionMake2D(0, 0, size, size), mipmapLevel: 0, withBytes: base, bytesPerRow: size * 4)
+        }
+        return tex
+    }
+
+    private static func makeStarFlareTexture(device: MTLDevice, size: Int) -> MTLTexture? {
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: size, height: size, mipmapped: false)
+        desc.storageMode = .shared
+        desc.usage = [.shaderRead]
+        guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+        var pixels = [UInt8](repeating: 0, count: size * size * 4)
+        let center = Float(size - 1) * 0.5
+        for y in 0..<size {
+            for x in 0..<size {
+                let dx = abs(Float(x) - center) / center
+                let dy = abs(Float(y) - center) / center
+                let dist = sqrt(dx * dx + dy * dy)
+                let core = exp(-dist * dist * 18.0)
+                let spikeH = exp(-dy * 18.0) * max(0, 1.0 - dx)
+                let spikeV = exp(-dx * 18.0) * max(0, 1.0 - dy)
+                let intensity = min(1.0, core + (spikeH + spikeV) * 0.72)
+                let val = UInt8(min(255, max(0, Int(intensity * 255))))
+                let idx = (y * size + x) * 4
+                pixels[idx] = val
+                pixels[idx + 1] = val
+                pixels[idx + 2] = val
+                pixels[idx + 3] = val
+            }
+        }
+        pixels.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            tex.replace(region: MTLRegionMake2D(0, 0, size, size), mipmapLevel: 0, withBytes: base, bytesPerRow: size * 4)
+        }
+        return tex
+    }
+
+    private static func makeStreakTexture(device: MTLDevice, width: Int, height: Int) -> MTLTexture? {
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false)
+        desc.storageMode = .shared
+        desc.usage = [.shaderRead]
+        guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let cy = Float(height - 1) * 0.5
+        for y in 0..<height {
+            let ny = abs(Float(y) - cy) / max(cy, 1)
+            let vertical = exp(-ny * ny * 10.0)
+            for x in 0..<width {
+                let fx = Float(x) / Float(max(width - 1, 1))
+                // Bright head near x=0.85 fading gently along tail toward x=0
+                let tail = fx < 0.85 ? pow(fx / 0.85, 2.2) : max(0, 1.0 - (fx - 0.85) / 0.15)
+                let intensity = min(1.0, vertical * tail)
+                let val = UInt8(min(255, max(0, Int(intensity * 255))))
+                let idx = (y * width + x) * 4
+                pixels[idx] = val
+                pixels[idx + 1] = val
+                pixels[idx + 2] = val
+                pixels[idx + 3] = val
+            }
+        }
+        pixels.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            tex.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, withBytes: base, bytesPerRow: width * 4)
         }
         return tex
     }

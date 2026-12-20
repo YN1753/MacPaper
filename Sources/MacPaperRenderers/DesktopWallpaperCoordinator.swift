@@ -2,8 +2,10 @@ import AppKit
 import Combine
 import CoreGraphics
 import Foundation
+import ImageIO
 import MacPaperCore
 import ServiceManagement
+import UniformTypeIdentifiers
 
 public enum WallpaperRendererError: Error, LocalizedError, Sendable {
     case missingEntryFile(String)
@@ -24,7 +26,9 @@ public enum WallpaperRendererError: Error, LocalizedError, Sendable {
 
 private final class CoordinatorCleanupBox: @unchecked Sendable {
     var fpsTimer: Timer?
+    var mouseTrailingTimer: Timer?
     var playlistTimers: [String: Timer] = [:]
+    var pendingTransitionWorkItems: [CGDirectDisplayID: DispatchWorkItem] = [:]
     var globalMouseMonitor: Any?
     var defaultObservers: [NSObjectProtocol] = []
     var workspaceObservers: [NSObjectProtocol] = []
@@ -32,10 +36,16 @@ private final class CoordinatorCleanupBox: @unchecked Sendable {
     func invalidateAll() {
         fpsTimer?.invalidate()
         fpsTimer = nil
+        mouseTrailingTimer?.invalidate()
+        mouseTrailingTimer = nil
         for timer in playlistTimers.values {
             timer.invalidate()
         }
         playlistTimers.removeAll()
+        for item in pendingTransitionWorkItems.values {
+            item.cancel()
+        }
+        pendingTransitionWorkItems.removeAll()
         if let monitor = globalMouseMonitor {
             NSEvent.removeMonitor(monitor)
             globalMouseMonitor = nil
@@ -66,6 +76,7 @@ private struct PlaylistTimerSignature: Equatable {
 @MainActor
 public final class DisplaySession: Identifiable {
     nonisolated public var id: CGDirectDisplayID { displayID }
+    public let sessionToken: UUID = UUID()
     public let displayID: CGDirectDisplayID
     public let screenID: String
     public let window: DesktopWindow
@@ -118,7 +129,7 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
     public weak var libraryStore: WallpaperLibraryStore?
 
     private let cleanupBox = CoordinatorCleanupBox()
-    private var lastMouseSampleTime: CFTimeInterval = 0
+    private var lastMouseSampleTimes: [CGDirectDisplayID: CFTimeInterval] = [:]
     private var playlistIndices: [String: Int] = [:]
     private var currentPlaylists: [WallpaperPlaylist] = []
     private var timerSignatures: [String: PlaylistTimerSignature] = [:]
@@ -142,7 +153,7 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
         refreshLaunchAtLoginStatus()
         bindGovernor()
         registerSystemObservers()
-        startFPSSamplingTimer()
+        updateFPSSamplingTimerState()
 
         if let libraryStore {
             attach(libraryStore: libraryStore)
@@ -239,6 +250,9 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
         let screenID = screen.macPaperScreenID
         let existingSession = sessions[displayID]
 
+        // Cancel any delayed transition timer from a previous apply on this display.
+        cleanupBox.pendingTransitionWorkItems.removeValue(forKey: displayID)?.cancel()
+
         // Only reuse an existing saved assignment if it belongs to the SAME wallpaper.
         let resolvedAssignment: DisplayAssignment
         if let customAssignment {
@@ -259,7 +273,8 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
         let govState = governor.perDisplayStates[displayID] ?? .active(fps: governor.settings.targetFPS)
         let shouldPause = isAllPaused || govState.isPaused
         let targetFPS = effectiveTargetFPS(for: resolvedAssignment, governorState: govState)
-        let initialMuted = isAllMuted || resolvedAssignment.volume <= 0.001 || govState.isMuted || shouldPause
+        let isPrimaryAudio = isPrimaryAudioDisplay(for: wallpaper.id, candidateDisplayID: displayID)
+        let initialMuted = isAllMuted || !isPrimaryAudio || resolvedAssignment.volume <= 0.001 || govState.isMuted || shouldPause
 
         let newRenderer: any WallpaperRenderer
         do {
@@ -278,36 +293,6 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
 
         lastError = nil
 
-        if let videoRenderer = newRenderer as? VideoWallpaperRenderer {
-            videoRenderer.onVideoDidEnd = { [weak self] in
-                Task { @MainActor in
-                    self?.handleVideoDidEnd(on: displayID)
-                }
-            }
-            videoRenderer.onPlaybackFailed = { [weak self] message in
-                Task { @MainActor in
-                    self?.lastError = message
-                }
-            }
-        } else if let webVideoRenderer = newRenderer as? WebVideoFallbackRenderer {
-            webVideoRenderer.onVideoDidEnd = { [weak self] in
-                Task { @MainActor in
-                    self?.handleVideoDidEnd(on: displayID)
-                }
-            }
-            webVideoRenderer.onPlaybackFailed = { [weak self] message in
-                Task { @MainActor in
-                    self?.lastError = message
-                }
-            }
-        } else if let webRenderer = newRenderer as? WebWallpaperRenderer {
-            webRenderer.onLoadFailed = { [weak self] message in
-                Task { @MainActor in
-                    self?.lastError = message
-                }
-            }
-        }
-
         let desktopWindow: DesktopWindow
         if let existingWindow = existingSession?.window {
             existingWindow.bind(to: screen)
@@ -323,6 +308,11 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
                 }
             }
         }
+        desktopWindow.onActiveSpaceChanged = { [weak self] in
+            Task { @MainActor in
+                self?.governor.evaluateNow()
+            }
+        }
 
         let previousRenderer = existingSession?.renderer
         let session = DisplaySession(
@@ -335,27 +325,100 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
             isManuallyPaused: false,
             governorState: govState
         )
+        let token = session.sessionToken
 
-        sessions[displayID] = session
-        applyEffectiveState(to: session)
-        libraryStore?.setAssignment(resolvedAssignment)
-
-        desktopWindow.transition(
-            to: newRenderer.view,
-            duration: crossfadeDuration,
-            cleanupOldView: {
-                previousRenderer?.teardown()
-            },
-            completion: { [weak self] in
+        // Guard every async renderer callback with sessionToken so a fading-out renderer never clobbers the active one.
+        if let videoRenderer = newRenderer as? VideoWallpaperRenderer {
+            videoRenderer.onVideoDidEnd = { [weak self] in
                 Task { @MainActor in
-                    if self?.governor.settings.enableDesktopSnapshotSync == true {
-                        self?.syncDesktopSnapshot(for: displayID)
-                    }
+                    guard let self, self.isCurrentSession(displayID: displayID, token: token) else { return }
+                    self.handleVideoDidEnd(on: displayID)
                 }
             }
-        )
+            videoRenderer.onPlaybackFailed = { [weak self] message in
+                Task { @MainActor in
+                    guard let self, self.isCurrentSession(displayID: displayID, token: token) else { return }
+                    self.lastError = message
+                }
+            }
+        } else if let webVideoRenderer = newRenderer as? WebVideoFallbackRenderer {
+            webVideoRenderer.onVideoDidEnd = { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.isCurrentSession(displayID: displayID, token: token) else { return }
+                    self.handleVideoDidEnd(on: displayID)
+                }
+            }
+            webVideoRenderer.onPlaybackFailed = { [weak self] message in
+                Task { @MainActor in
+                    guard let self, self.isCurrentSession(displayID: displayID, token: token) else { return }
+                    self.lastError = message
+                }
+            }
+        } else if let webRenderer = newRenderer as? WebWallpaperRenderer {
+            webRenderer.onLoadFailed = { [weak self] message in
+                Task { @MainActor in
+                    guard let self, self.isCurrentSession(displayID: displayID, token: token) else { return }
+                    self.lastError = message
+                }
+            }
+        }
+
+        sessions[displayID] = session
+        // Re-evaluate all sessions so duplicate-wallpaper audio deduplication updates immediately.
+        enforceAllSessionStates()
+        libraryStore?.setAssignment(resolvedAssignment)
+
+        let startTransition: @MainActor () -> Void = { [weak self] in
+            guard let self, self.isCurrentSession(displayID: displayID, token: token) else {
+                previousRenderer?.teardown()
+                return
+            }
+            self.cleanupBox.pendingTransitionWorkItems.removeValue(forKey: displayID)?.cancel()
+            desktopWindow.transition(
+                to: newRenderer.view,
+                duration: crossfadeDuration,
+                cleanupOldView: {
+                    previousRenderer?.teardown()
+                },
+                completion: { [weak self] in
+                    Task { @MainActor in
+                        guard let self, self.isCurrentSession(displayID: displayID, token: token) else { return }
+                        if self.governor.settings.enableDesktopSnapshotSync {
+                            self.syncDesktopSnapshot(for: displayID)
+                        }
+                    }
+                }
+            )
+        }
+
+        if newRenderer.isReadyForDisplay || crossfadeDuration <= 0.01 {
+            startTransition()
+        } else {
+            // Avoid Old -> Black -> New flash: wait briefly (<= 0.4s) for first frame decode / page load.
+            var didStart = false
+            let triggerOnce: @MainActor () -> Void = {
+                guard !didStart else { return }
+                didStart = true
+                startTransition()
+            }
+            newRenderer.onReadyForDisplay = { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.isCurrentSession(displayID: displayID, token: token) else { return }
+                    triggerOnce()
+                }
+            }
+            let timeoutItem = DispatchWorkItem { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.isCurrentSession(displayID: displayID, token: token) else { return }
+                    triggerOnce()
+                }
+            }
+            cleanupBox.pendingTransitionWorkItems[displayID] = timeoutItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: timeoutItem)
+        }
 
         updateMouseMonitorState()
+        updateFPSSamplingTimerState()
         updateFPSSnapshot()
         return true
     }
@@ -377,11 +440,15 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
     }
 
     public func clearDisplay(_ displayID: CGDirectDisplayID) {
+        cleanupBox.pendingTransitionWorkItems.removeValue(forKey: displayID)?.cancel()
+        lastMouseSampleTimes.removeValue(forKey: displayID)
         guard let session = sessions.removeValue(forKey: displayID) else { return }
         session.renderer.teardown()
         session.window.teardown()
         displayFPS.removeValue(forKey: session.screenID)
+        enforceAllSessionStates()
         updateMouseMonitorState()
+        updateFPSSamplingTimerState()
     }
 
     public func clearAllDisplays() {
@@ -422,6 +489,8 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
         session.isManuallyPaused = paused
         applyEffectiveState(to: session)
         updateMouseMonitorState()
+        updateFPSSamplingTimerState()
+        updateFPSSnapshot()
     }
 
     public func updateAssignment(_ assignment: DisplayAssignment, for displayID: CGDirectDisplayID) {
@@ -452,7 +521,7 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
     public func updateVolume(_ volume: Double, for displayID: CGDirectDisplayID) {
         guard let session = sessions[displayID] else { return }
         session.assignment.volume = min(max(volume, 0.0), 1.0)
-        applyEffectiveState(to: session)
+        enforceAllSessionStates()
         libraryStore?.setAssignment(session.assignment)
     }
 
@@ -583,14 +652,12 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
             )
         }
 
-        // Remove timers that were deleted or changed schedule.
         for (id, oldSig) in timerSignatures {
             if nextSignatures[id] != oldSig {
                 cleanupBox.playlistTimers.removeValue(forKey: id)?.invalidate()
             }
         }
 
-        // Start only newly added or modified timers.
         for playlist in currentPlaylists where nextSignatures[playlist.id] != nil {
             if cleanupBox.playlistTimers[playlist.id] != nil { continue }
             let interval = max(30.0, playlist.intervalMinutes * 60.0)
@@ -608,7 +675,6 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
 
     private func handleVideoDidEnd(on displayID: CGDirectDisplayID) {
         guard let session = sessions[displayID] else { return }
-        // Advance only the single most-specific matching playlist.
         let matching = currentPlaylists.filter {
             $0.isEnabled &&
             $0.switchMode == .videoEnd &&
@@ -660,7 +726,7 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
         refreshLaunchAtLoginStatus()
     }
 
-    // MARK: - Desktop Static Snapshot Sync
+    // MARK: - Desktop Static Snapshot Sync (Direct CGImage → JPEG off MainActor)
 
     public func syncDesktopSnapshot(for displayID: CGDirectDisplayID) {
         guard let session = sessions[displayID],
@@ -671,30 +737,34 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
         let targetURL = snapshotDirectoryURL.appendingPathComponent("desktop-\(displayID).jpg")
         let fallbackPreviewURL = session.wallpaper.previewURL
         let snapshotDir = snapshotDirectoryURL
+        let token = session.sessionToken
 
         let finishWithImage: @MainActor (NSImage?) -> Void = { [weak self] image in
-            let tiffData = image?.tiffRepresentation
+            guard let self, self.isCurrentSession(displayID: displayID, token: token) else { return }
+            var rect = CGRect.zero
+            let cgImage = image?.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+
             Task.detached(priority: .utility) {
                 let fm = FileManager.default
                 do {
                     try fm.createDirectory(at: snapshotDir, withIntermediateDirectories: true)
-                    if let tiffData,
-                       let bitmap = NSBitmapImageRep(data: tiffData),
-                       let jpegData = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.9]) {
+                    if let cgImage, let jpegData = Self.encodeJPEG(from: cgImage, quality: 0.9) {
                         try jpegData.write(to: targetURL, options: .atomic)
                         await MainActor.run { [weak self] in
+                            guard let self, self.isCurrentSession(displayID: displayID, token: token) else { return }
                             do {
                                 try NSWorkspace.shared.setDesktopImageURL(targetURL, for: screen, options: [:])
                             } catch {
-                                self?.lastError = "Snapshot sync failed: \(error.localizedDescription)"
+                                self.lastError = "Snapshot sync failed: \(error.localizedDescription)"
                             }
                         }
                     } else if let fallbackPreviewURL, fm.fileExists(atPath: fallbackPreviewURL.path) {
                         await MainActor.run { [weak self] in
+                            guard let self, self.isCurrentSession(displayID: displayID, token: token) else { return }
                             do {
                                 try NSWorkspace.shared.setDesktopImageURL(fallbackPreviewURL, for: screen, options: [:])
                             } catch {
-                                self?.lastError = "Snapshot sync failed: \(error.localizedDescription)"
+                                self.lastError = "Snapshot sync failed: \(error.localizedDescription)"
                             }
                         }
                     }
@@ -715,6 +785,22 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
         } else {
             finishWithImage(session.renderer.captureSnapshot())
         }
+    }
+
+    private nonisolated static func encodeJPEG(from cgImage: CGImage, quality: Double) -> Data? {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            data,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        CGImageDestinationAddImage(dest, cgImage, options as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
     }
 
     // MARK: - Screens & Governor
@@ -744,6 +830,7 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
 
         governor.evaluateNow()
         updateMouseMonitorState()
+        updateFPSSamplingTimerState()
     }
 
     private func bindGovernor() {
@@ -769,13 +856,15 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
             applyEffectiveState(to: session)
         }
         updateMouseMonitorState()
+        updateFPSSamplingTimerState()
         updateFPSSnapshot()
     }
 
     private func applyEffectiveState(to session: DisplaySession) {
         let govState = session.governorState
         let shouldPause = isAllPaused || session.isManuallyPaused || govState.isPaused
-        let shouldMute = isAllMuted || session.assignment.volume <= 0.001 || govState.isMuted || shouldPause
+        let isPrimaryAudio = isPrimaryAudioDisplay(for: session.wallpaper.id, candidateDisplayID: session.displayID)
+        let shouldMute = isAllMuted || !isPrimaryAudio || session.assignment.volume <= 0.001 || govState.isMuted || shouldPause
         let fpsLimit = effectiveTargetFPS(for: session.assignment, governorState: govState)
 
         session.renderer.setVolume(session.assignment.volume)
@@ -784,6 +873,27 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
             session.renderer.setFPSLimit(fpsLimit)
         }
         session.renderer.setPaused(shouldPause)
+    }
+
+    /// Ensures only one display plays audio when the same wallpaper is mirrored across multiple monitors.
+    private func isPrimaryAudioDisplay(for wallpaperID: String, candidateDisplayID: CGDirectDisplayID) -> Bool {
+        let matching = sessions.values.filter {
+            $0.wallpaper.id == wallpaperID &&
+            !$0.isManuallyPaused &&
+            !$0.governorState.isPaused &&
+            $0.assignment.volume > 0.001
+        }
+        guard matching.count > 1 else { return true }
+        let mainID = CGMainDisplayID()
+        if matching.contains(where: { $0.displayID == mainID }) {
+            return candidateDisplayID == mainID
+        }
+        guard let lowest = matching.map(\.displayID).min() else { return true }
+        return candidateDisplayID == lowest
+    }
+
+    private func isCurrentSession(displayID: CGDirectDisplayID, token: UUID) -> Bool {
+        sessions[displayID]?.sessionToken == token
     }
 
     private func effectiveTargetFPS(for assignment: DisplayAssignment, governorState: GovernorState) -> Int {
@@ -819,15 +929,17 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
         } else if !needsMonitor, let monitor = cleanupBox.globalMouseMonitor {
             NSEvent.removeMonitor(monitor)
             cleanupBox.globalMouseMonitor = nil
+            cleanupBox.mouseTrailingTimer?.invalidate()
+            cleanupBox.mouseTrailingTimer = nil
         }
     }
 
-    private func dispatchMouseLocation() {
+    private func dispatchMouseLocation(isTrailingFlush: Bool = false) {
         let now = CACurrentMediaTime()
-        guard now - lastMouseSampleTime >= (1.0 / 60.0) else { return }
-        lastMouseSampleTime = now
-
         let mousePoint = NSEvent.mouseLocation
+        let minInterval: CFTimeInterval = 1.0 / 60.0
+        var needsTrailingFlush = false
+
         for screen in NSScreen.screens {
             guard screen.frame.contains(mousePoint),
                   let displayID = screen.displayID,
@@ -839,12 +951,28 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
                 continue
             }
 
+            let lastTime = lastMouseSampleTimes[displayID] ?? 0
+            if !isTrailingFlush && (now - lastTime) < minInterval {
+                needsTrailingFlush = true
+                break
+            }
+
             let frame = screen.frame
             guard frame.width > 0, frame.height > 0 else { continue }
             let nx = min(max((mousePoint.x - frame.minX) / frame.width, 0.0), 1.0)
             let ny = min(max((mousePoint.y - frame.minY) / frame.height, 0.0), 1.0)
+            lastMouseSampleTimes[displayID] = now
             session.renderer.updateMouseLocation(normalized: CGPoint(x: nx, y: ny))
             break
+        }
+
+        if needsTrailingFlush && cleanupBox.mouseTrailingTimer == nil {
+            cleanupBox.mouseTrailingTimer = Timer.scheduledTimer(withTimeInterval: minInterval, repeats: false) { [weak self] _ in
+                Task { @MainActor in
+                    self?.cleanupBox.mouseTrailingTimer = nil
+                    self?.dispatchMouseLocation(isTrailingFlush: true)
+                }
+            }
         }
     }
 
@@ -889,7 +1017,8 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
                     muted: muted,
                     paused: paused,
                     playbackRate: assignment.playbackRate,
-                    fpsLimit: effectiveFPS
+                    fpsLimit: effectiveFPS,
+                    initialSize: screen.frame.size
                 )
                 renderer.setColorAdjustments(
                     brightness: assignment.brightness,
@@ -927,7 +1056,8 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
                 muted: muted,
                 paused: paused,
                 playbackRate: assignment.playbackRate,
-                fpsLimit: effectiveFPS
+                fpsLimit: effectiveFPS,
+                initialSize: screen.frame.size
             )
             renderer.setFillMode(assignment.fillMode)
             renderer.setColorAdjustments(
@@ -970,6 +1100,18 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
             }
         )
 
+        cleanupBox.workspaceObservers.append(
+            wsCenter.addObserver(
+                forName: NSWorkspace.activeSpaceDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.governor.evaluateNow()
+                }
+            }
+        )
+
         for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.didWakeNotification] {
             cleanupBox.workspaceObservers.append(
                 wsCenter.addObserver(
@@ -985,12 +1127,20 @@ public final class DesktopWallpaperCoordinator: ObservableObject {
         }
     }
 
-    private func startFPSSamplingTimer() {
-        cleanupBox.fpsTimer?.invalidate()
-        cleanupBox.fpsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.updateFPSSnapshot()
+    private func updateFPSSamplingTimerState() {
+        let hasActiveSession = !isAllPaused && sessions.values.contains {
+            !$0.isManuallyPaused && !$0.governorState.isPaused
+        }
+        if hasActiveSession && cleanupBox.fpsTimer == nil {
+            cleanupBox.fpsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    self?.updateFPSSnapshot()
+                }
             }
+        } else if !hasActiveSession && cleanupBox.fpsTimer != nil {
+            cleanupBox.fpsTimer?.invalidate()
+            cleanupBox.fpsTimer = nil
+            updateFPSSnapshot()
         }
     }
 

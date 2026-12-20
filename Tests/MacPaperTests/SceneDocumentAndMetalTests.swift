@@ -216,8 +216,9 @@ struct SceneDocumentAndMetalTests {
         }
     }
 
-    @Test func layerUniformsStrideIs256Bytes() {
-        #expect(MemoryLayout<LayerUniforms>.stride == 256)
+    @Test func layerUniformsStrideIs304BytesAnd16Aligned() {
+        #expect(MemoryLayout<LayerUniforms>.stride == 304)
+        #expect(MemoryLayout<LayerUniforms>.stride % 16 == 0)
     }
 
     @Test func multiPassEffectMaskAndDefaultParallaxAndWEParticleSchema() throws {
@@ -617,5 +618,300 @@ struct SceneDocumentAndMetalTests {
         print(String(format: "[LIVE 1948961570] layers=%d bg.kind=%@ bg.tex=%@ avgRGB=(%.1f, %.1f, %.1f)", doc.layers.count, "\(bg.kind)", bg.texturePath ?? "nil", avgR, avgG, avgB))
         #expect(overall < 230.0)
         #expect(overall > 10.0)
+    }
+
+    @Test func waterflowParsesSeparatelyFromWaterwavesAndAnimates() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let sceneJSON = """
+        {
+          "general": {
+            "orthogonalprojection": { "width": 256, "height": 256 },
+            "clearcolor": "0.0 0.0 0.0"
+          },
+          "objects": [
+            {
+              "id": 1,
+              "name": "Flowing Clouds",
+              "origin": "128 128 0",
+              "size": "256 256",
+              "image": "models/clouds.json",
+              "effects": [
+                {
+                  "file": "effects/waterflow/effect.json",
+                  "visible": true,
+                  "passes": [
+                    {
+                      "textures": ["previous", "masks/flow.tex", "effects/waterflowphase.tex"],
+                      "constantshadervalues": {
+                        "phasescale": 1.25,
+                        "speed": 0.45,
+                        "strength": 0.35
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+        """
+
+        // Striped texture so flow advection creates measurable pixel change between t=0 and t=1.2
+        var stripeRGBA = Data(capacity: 32 * 32 * 4)
+        for y in 0..<32 {
+            for x in 0..<32 {
+                let v: UInt8 = ((x + y) / 4) % 2 == 0 ? 220 : 30
+                stripeRGBA.append(contentsOf: [v, 80, 200, 255])
+            }
+        }
+        let cloudsTEX = TEXImage.encodeRGBA(width: 32, height: 32, rgbaData: stripeRGBA, compressLZ4: false)
+
+        // Flow map pointing diagonally (R=230, G=180)
+        var flowRGBA = Data(capacity: 16 * 16 * 4)
+        for _ in 0..<(16 * 16) {
+            flowRGBA.append(contentsOf: [230, 180, 255, 255])
+        }
+        let flowTEX = TEXImage.encodeRGBA(width: 16, height: 16, rgbaData: flowRGBA, compressLZ4: false)
+
+        var phaseRGBA = Data(capacity: 16 * 16 * 4)
+        for i in 0..<(16 * 16) {
+            let p = UInt8((i * 19) & 0xFF)
+            phaseRGBA.append(contentsOf: [p, p, p, 255])
+        }
+        let phaseTEX = TEXImage.encodeRGBA(width: 16, height: 16, rgbaData: phaseRGBA, compressLZ4: false)
+
+        let pkg = try PKGArchive(data: PKGArchive.build(entries: [
+            ("scene.json", Data(sceneJSON.utf8)),
+            ("models/clouds.json", Data(#"{"material":"materials/clouds.json","width":256,"height":256}"#.utf8)),
+            ("materials/clouds.json", Data(#"{"passes":[{"blending":"normal","textures":["materials/clouds.tex"]}]}"#.utf8)),
+            ("materials/clouds.tex", cloudsTEX),
+            ("masks/flow.tex", flowTEX),
+            ("effects/waterflowphase.tex", phaseTEX)
+        ], version: "PKGV0023"))
+
+        let doc = try SceneDocument.parse(data: Data(sceneJSON.utf8), archive: pkg)
+        let wf = try #require(doc.layers.first?.effects.first)
+        #expect(wf.kind == .waterflow)
+        #expect(wf.maskTexturePath == "masks/flow.tex")
+        #expect(wf.phaseTexturePath == "effects/waterflowphase.tex")
+        #expect(abs(wf.phaseScale - 1.25) < 0.001)
+        #expect(abs(wf.speed.defaultValue - 0.45) < 0.001)
+
+        let renderer = try MetalSceneRenderer(device: device, document: doc)
+        defer { renderer.teardown() }
+        let frame0 = try #require(renderer.renderOffscreenRGBA(width: 128, height: 128, advanceSeconds: 0.0))
+        let frame1 = try #require(renderer.renderOffscreenRGBA(width: 128, height: 128, advanceSeconds: 1.2))
+        let diff = meanAbsRGBDiff(frame0, frame1)
+        #expect(diff > 0.5, "Expected measurable waterflow animation diff, got \(diff)")
+    }
+
+    @Test func foliageswayParsesRealWEConstantNames() throws {
+        let sceneJSON = """
+        {
+          "objects": [
+            {
+              "id": 1,
+              "name": "Bamboo Leaves",
+              "origin": "960 540 0",
+              "size": "1920 1080",
+              "image": "models/leaves.json",
+              "effects": [
+                {
+                  "file": "effects/foliagesway/effect.json",
+                  "visible": true,
+                  "passes": [
+                    {
+                      "textures": ["previous", "masks/sway.tex"],
+                      "constantshadervalues": {
+                        "speeduv": 2.3,
+                        "power": 1.4,
+                        "ratio": 0.3,
+                        "phase": 0.5,
+                        "scrolldirection": 0.75,
+                        "strength": 0.26
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+        """
+        let pkg = try PKGArchive(data: PKGArchive.build(entries: [
+            ("scene.json", Data(sceneJSON.utf8)),
+            ("models/leaves.json", Data(#"{"material":"materials/leaves.json"}"#.utf8)),
+            ("materials/leaves.json", Data(#"{"passes":[{"textures":["materials/leaves.tex"]}]}"#.utf8))
+        ], version: "PKGV0021"))
+        let doc = try SceneDocument.parse(data: Data(sceneJSON.utf8), archive: pkg)
+        let foliage = try #require(doc.layers.first?.effects.first)
+        #expect(foliage.kind == .foliage)
+        #expect(abs(foliage.speed.defaultValue - 2.3) < 0.001)
+        #expect(abs(foliage.power - 1.4) < 0.001)
+        #expect(abs(foliage.ratio - 0.3) < 0.001)
+        #expect(abs(foliage.phase - 0.5) < 0.001)
+        #expect(abs(foliage.scrollDirection - 0.75) < 0.001)
+    }
+
+    @Test func embeddedPNGAndMultiMipTexGenerateMipmapsAndPremulFlags() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+
+        // 1. Embedded PNG -> mipmapLevelCount > 1 & isPremultiplied == true
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: 64,
+            height: 64,
+            bitsPerComponent: 8,
+            bytesPerRow: 64 * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(red: 0.4, green: 0.7, blue: 0.9, alpha: 0.8)
+        ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        let cgImage = try #require(ctx.makeImage())
+        let pngData = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(pngData, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        #expect(CGImageDestinationFinalize(dest))
+        let pngPayload = pngData as Data
+
+        func buildTEX(width: UInt32, height: UInt32, container: String, fif: Int32, mips: [(w: UInt32, h: UInt32, data: Data)]) -> Data {
+            var out = Data()
+            func asciiZ(_ s: String) { out.append(contentsOf: s.utf8); out.append(0) }
+            func u32(_ v: UInt32) { var le = v.littleEndian; withUnsafeBytes(of: &le) { out.append(contentsOf: $0) } }
+            asciiZ("TEXV0005")
+            asciiZ("TEXI0001")
+            u32(TEXFormat.rgba8888.rawValue)
+            u32(0)
+            u32(width); u32(height)
+            u32(width); u32(height)
+            u32(0)
+            asciiZ(container)
+            u32(1)
+            u32(UInt32(bitPattern: fif))
+            if container == "TEXB0004" { u32(0) }
+            u32(UInt32(mips.count))
+            for m in mips {
+                u32(m.w); u32(m.h)
+                u32(0) // uncompressed
+                u32(UInt32(m.data.count))
+                u32(UInt32(m.data.count))
+                out.append(m.data)
+            }
+            return out
+        }
+
+        let pngTEX = buildTEX(width: 64, height: 64, container: "TEXB0003", fif: 13, mips: [(64, 64, pngPayload)])
+        let multiMipTEX = buildTEX(width: 8, height: 8, container: "TEXB0004", fif: -1, mips: [
+            (8, 8, Data(repeating: 180, count: 8 * 8 * 4)),
+            (4, 4, Data(repeating: 160, count: 4 * 4 * 4)),
+            (2, 2, Data(repeating: 140, count: 2 * 2 * 4))
+        ])
+
+        let pkg = try PKGArchive(data: PKGArchive.build(entries: [
+            ("materials/png.tex", pngTEX),
+            ("materials/raw_mips.tex", multiMipTEX)
+        ], version: "PKGV0023"))
+        let doc = try SceneDocument.parse(data: Data(#"{"objects":[]}"#.utf8), archive: pkg)
+        let cache = TextureCache(device: device)
+        defer { cache.teardown() }
+
+        let pngInfo = try #require(cache.textureInfo(forPath: "materials/png.tex", in: doc))
+        #expect(pngInfo.texture.mipmapLevelCount > 1)
+        #expect(pngInfo.isPremultiplied)
+
+        let rawInfo = try #require(cache.textureInfo(forPath: "materials/raw_mips.tex", in: doc))
+        #expect(rawInfo.texture.mipmapLevelCount == 3)
+        #expect(!rawInfo.isPremultiplied)
+    }
+
+    @Test func proceduralParticleTexturesAreDistinct() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let cache = TextureCache(device: device)
+        defer { cache.teardown() }
+
+        let halo = try #require(cache.proceduralParticleTexture(for: "particle/halo"))
+        let flare = try #require(cache.proceduralParticleTexture(for: "particle/light/flare_1"))
+        let drop = try #require(cache.proceduralParticleTexture(for: "particle/drop"))
+
+        #expect(halo !== flare)
+        #expect(flare !== drop)
+        #expect(halo !== drop)
+        #expect(halo.width > 0 && flare.width > 0 && drop.width > 0)
+    }
+
+    @Test func offscreenRenderDoesNotClobberState() throws {
+        _ = try #require(MTLCreateSystemDefaultDevice())
+        let cacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MacPaperOffscreen-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: cacheDir) }
+
+        let sampleItem = try SampleSceneGenerator.generateSampleItem(in: cacheDir)
+        let renderer = try MetalSceneRenderer(item: sampleItem)
+        defer { renderer.teardown() }
+
+        for i in 0..<4 {
+            let rgba = try #require(renderer.renderOffscreenRGBA(width: 128, height: 128, advanceSeconds: Float(i) * 0.1))
+            #expect(rgba.count == 128 * 128 * 4)
+            let hasNonZero = rgba.contains(where: { $0 > 0 })
+            #expect(hasNonZero)
+        }
+    }
+
+    @Test func liveAllThreeWorkshopScenesRenderAndAnimateIfPresent() throws {
+        let workshopRoot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/MacPaper/Workshop/431960", isDirectory: true)
+        for wid in ["1948961570", "3281243088", "3387894615"] {
+            let dir = workshopRoot.appendingPathComponent(wid, isDirectory: true)
+            guard FileManager.default.fileExists(atPath: dir.appendingPathComponent("scene.pkg").path) else {
+                continue
+            }
+            let item = try ProjectJSONParser.parseDirectory(dir, source: .steamLocal)
+            let renderer = try MetalSceneRenderer(item: item)
+            defer { renderer.teardown() }
+
+            let f0 = try #require(renderer.renderOffscreenRGBA(width: 256, height: 144, advanceSeconds: 0.0))
+            let f1 = try #require(renderer.renderOffscreenRGBA(width: 256, height: 144, advanceSeconds: 1.0))
+            let (avgR, avgG, avgB) = averageRGB(f1)
+            let overall = (avgR + avgG + avgB) / 3.0
+            let motionDiff = meanAbsRGBDiff(f0, f1)
+            print(String(format: "[LIVE SCENE %@] avgRGB=(%.1f, %.1f, %.1f) motionDiff=%.4f", wid, avgR, avgG, avgB, motionDiff))
+            #expect(overall > 10.0 && overall < 235.0, "Scene \(wid) avgRGB out of expected range: \(overall)")
+            #expect(motionDiff > 0.0, "Scene \(wid) produced zero motion between t=0 and t=1.0")
+        }
+    }
+
+    private func averageRGB(_ rgba: Data) -> (Double, Double, Double) {
+        let count = max(1, rgba.count / 4)
+        var r = 0.0, g = 0.0, b = 0.0
+        rgba.withUnsafeBytes { raw in
+            let p = raw.bindMemory(to: UInt8.self)
+            for i in 0..<count {
+                r += Double(p[i * 4])
+                g += Double(p[i * 4 + 1])
+                b += Double(p[i * 4 + 2])
+            }
+        }
+        return (r / Double(count), g / Double(count), b / Double(count))
+    }
+
+    private func meanAbsRGBDiff(_ a: Data, _ b: Data) -> Double {
+        let count = min(a.count, b.count) / 4
+        guard count > 0 else { return 0 }
+        var total = 0.0
+        a.withUnsafeBytes { rawA in
+            b.withUnsafeBytes { rawB in
+                let pa = rawA.bindMemory(to: UInt8.self)
+                let pb = rawB.bindMemory(to: UInt8.self)
+                for i in 0..<count {
+                    total += abs(Double(pa[i * 4]) - Double(pb[i * 4]))
+                    total += abs(Double(pa[i * 4 + 1]) - Double(pb[i * 4 + 1]))
+                    total += abs(Double(pa[i * 4 + 2]) - Double(pb[i * 4 + 2]))
+                }
+            }
+        }
+        return total / Double(count * 3)
     }
 }

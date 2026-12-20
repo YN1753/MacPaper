@@ -19,7 +19,7 @@ public struct BackgroundUniforms {
     }
 }
 
-/// Uniform block shared with the layer quad shader (256 bytes, 16-byte aligned).
+/// Uniform block shared with the layer quad shader (304 bytes, 16-byte aligned).
 public struct LayerUniforms {
     public var positionAndSize: SIMD4<Float>      // xy = center (NDC), zw = half-size (NDC)
     public var rotationAndAlpha: SIMD4<Float>     // x = rotation rad, y = alpha, z = time, w = aspect
@@ -36,7 +36,10 @@ public struct LayerUniforms {
     public var spriteUVRect: SIMD4<Float>         // xy = offset, zw = size
     public var maskUVScaleAndGodrays: SIMD4<Float> // xy = maskUVScale, z = godraysThreshold, w = godraysLength
     public var shakeAndPulse: SIMD4<Float>        // x = shakeStrength, y = shakeSpeed, z = shakeFreq, w = pulseMode (0=alpha, 1=brightness)
-    public var effectMaskBits: SIMD4<UInt32>      // x = masked-effect bitmask, y = hasMaskFlag, z = foliageUsesMask, w = reserved
+    public var effectMaskBits: SIMD4<UInt32>      // x = primary masked-effect bitmask, y = hasMaskFlag, z = foliageUsesMask, w = hasSecondaryMaskFlag
+    public var waterflowParams: SIMD4<Float>      // x = speed, y = strength, z = phaseScale, w = hasPhaseTex (0/1)
+    public var foliageExtra: SIMD4<Float>         // x = power, y = ratio, z = phase, w = scrollDirection
+    public var secondaryMaskParams: SIMD4<Float>  // xy = secondaryMaskUVScale, z = secondaryMaskBitmask(float), w = reserved
 
     public init() {
         self.positionAndSize = SIMD4<Float>(0, 0, 1, 1)
@@ -55,6 +58,9 @@ public struct LayerUniforms {
         self.maskUVScaleAndGodrays = SIMD4<Float>(1, 1, 0.65, 0.45)
         self.shakeAndPulse = SIMD4<Float>(0, 1, 1, 0)
         self.effectMaskBits = .zero
+        self.waterflowParams = .zero
+        self.foliageExtra = SIMD4<Float>(1, 1, 0, 0)
+        self.secondaryMaskParams = SIMD4<Float>(1, 1, 0, 0)
     }
 }
 
@@ -124,7 +130,10 @@ public enum MetalShaders {
         float4 spriteUVRect;          // xy = offset, zw = size
         float4 maskUVScaleAndGodrays; // xy = maskUVScale, z = godraysThreshold, w = godraysLength
         float4 shakeAndPulse;         // x = shakeStrength, y = shakeSpeed, z = shakeFreq, w = pulseMode
-        uint4 effectMaskBits;         // x = masked-effect bitmask, y = hasMaskFlag, z = foliageUsesMask, w = reserved
+        uint4 effectMaskBits;         // x = primary mask bitmask, y = hasMaskFlag, z = foliageUsesMask, w = hasSecondaryMaskFlag
+        float4 waterflowParams;       // x = speed, y = strength, z = phaseScale, w = hasPhaseTex
+        float4 foliageExtra;          // x = power, y = ratio, z = phase, w = scrollDirection
+        float4 secondaryMaskParams;   // xy = secondaryMaskUVScale, z = secondaryMaskBitmask(float), w = reserved
     };
 
     struct ParticleInstance {
@@ -137,15 +146,35 @@ public enum MetalShaders {
         float4 colorAdjust;       // x = brightness, y = contrast, z = saturation, w = unused
     };
 
+    static inline float3 srgbToLinear(float3 c) {
+        float3 lo = c / 12.92;
+        float3 hi = pow(max((c + 0.055) / 1.055, float3(0.0)), float3(2.4));
+        return select(lo, hi, c > 0.04045);
+    }
+
+    static inline float3 linearToSrgb(float3 c) {
+        float3 lo = c * 12.92;
+        float3 hi = 1.055 * pow(max(c, float3(0.0)), float3(1.0 / 2.4)) - 0.055;
+        return select(lo, hi, c > 0.0031308);
+    }
+
+    static inline float interleavedGradientNoise(float2 p) {
+        return fract(52.9829189 * fract(dot(p, float2(0.06711056, 0.00583715))));
+    }
+
     static inline float3 applyColorGrading(float3 rgb, float4 adjust) {
         float brightness = adjust.x;
         float contrast = adjust.y;
         float saturation = adjust.z;
-
-        float3 c = (rgb - 0.5) * contrast + 0.5 + brightness;
+        // Exact identity fast-path when adjustments are neutral
+        if (abs(brightness) < 0.0005 && abs(contrast - 1.0) < 0.0005 && abs(saturation - 1.0) < 0.0005) {
+            return rgb;
+        }
+        float3 lin = srgbToLinear(clamp(rgb, 0.0, 1.0));
+        float3 c = (lin - 0.21404) * contrast + 0.21404 + brightness * 0.5;
         float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
         c = mix(float3(luma), c, saturation);
-        return clamp(c, 0.0, 1.0);
+        return clamp(linearToSrgb(max(c, float3(0.0))), 0.0, 1.0);
     }
 
     // -------------------------------------------------------------------------
@@ -257,41 +286,65 @@ public enum MetalShaders {
         constant LayerUniforms& u [[buffer(0)]],
         texture2d<float> tex [[texture(0)]],
         texture2d<float> maskTex [[texture(1)]],
+        texture2d<float> phaseTex [[texture(2)]],
+        texture2d<float> secondaryMaskTex [[texture(3)]],
         sampler samp [[sampler(0)]],
-        sampler maskSamp [[sampler(1)]]
+        sampler maskSamp [[sampler(1)]],
+        sampler repeatSamp [[sampler(2)]]
     ) {
         float2 logicalUV = in.uv;
         float time = u.rotationAndAlpha.z;
-        float rawMask = 1.0;
+
+        float4 rawMaskSample = float4(1.0);
         if (u.effectMaskBits.y > 0u) {
-            rawMask = maskTex.sample(maskSamp, logicalUV * u.maskUVScaleAndGodrays.xy).r;
+            rawMaskSample = maskTex.sample(maskSamp, logicalUV * u.maskUVScaleAndGodrays.xy);
+        }
+        float rawMask = rawMaskSample.r;
+        float rawMask2 = 1.0;
+        if (u.effectMaskBits.w > 0u) {
+            rawMask2 = secondaryMaskTex.sample(maskSamp, logicalUV * u.secondaryMaskParams.xy).r;
         }
         uint maskBits = u.effectMaskBits.x;
+        uint secondaryBits = uint(u.secondaryMaskParams.z + 0.5);
+
+        // Resolve weight for a given effect bit from primary or secondary mask
+        #define EFFECT_WEIGHT(bit) \
+            (((secondaryBits & (bit)) != 0u) ? rawMask2 : (((maskBits & (bit)) != 0u) ? rawMask : 1.0))
 
         // Scroll (bit 0)
-        float scrollW = ((maskBits & (1u << 0)) != 0u) ? rawMask : 1.0;
-        float2 uv = logicalUV + u.scrollAndShake.xy * scrollW;
+        float2 uv = logicalUV + u.scrollAndShake.xy * EFFECT_WEIGHT(1u << 0);
 
         // Shake (bit 1) — localized UV shimmer instead of whole-quad shift
         if (u.shakeAndPulse.x > 0.0001) {
-            float shakeW = ((maskBits & (1u << 1)) != 0u) ? rawMask : 1.0;
+            float shakeW = EFFECT_WEIGHT(1u << 1);
             uv += float2(
                 sin(time * u.shakeAndPulse.y * 3.1 + uv.y * u.shakeAndPulse.z * 6.28318),
                 cos(time * u.shakeAndPulse.y * 2.7 + uv.x * u.shakeAndPulse.z * 6.28318)
             ) * u.shakeAndPulse.x * 0.0035 * shakeW;
         }
 
-        // Masked foliage horizontal UV sway (bit 5)
+        // Masked foliage sway (bit 5) — directional organic dual-frequency wind wave
         if (u.waveParams.w > 0.0001 && u.effectMaskBits.z > 0u) {
-            float foliageW = ((maskBits & (1u << 5)) != 0u) ? rawMask : 1.0;
-            float sway = sin(time * u.foliageAndTint.x + uv.x * 4.0 * u.foliageAndTint.y + uv.y * 3.0)
-                       * u.waveParams.w * 0.35 * foliageW;
-            uv.x += sway;
+            float rawFoliageMask = EFFECT_WEIGHT(1u << 5);
+            float fPower = max(u.foliageExtra.x, 0.05);
+            float fRatio = clamp(u.foliageExtra.y, 0.0, 2.0);
+            float fPhase = u.foliageExtra.z;
+            float fDir = u.foliageExtra.w;
+            float fWeight = pow(clamp(rawFoliageMask, 0.0, 1.0), fPower);
+            float fSpeed = u.foliageAndTint.x;
+            float fScale = max(u.foliageAndTint.y, 0.005);
+            float2 windDir = float2(cos(fDir), sin(fDir));
+            float2 perpDir = float2(-windDir.y, windDir.x);
+            float freqFactor = max(fScale * 40.0, 0.8);
+            float wave1 = sin(time * fSpeed + dot(uv, windDir) * freqFactor + fPhase);
+            float wave2 = sin(time * fSpeed * 1.37 + dot(uv, perpDir) * freqFactor * 1.31 + fPhase * 1.7) * 0.45;
+            float amp = u.waveParams.w * 0.16 * fWeight;
+            uv += (windDir * wave1 + perpDir * wave2 * fRatio) * amp;
         }
 
         // Spin effect (bit 3)
         if (abs(u.uvScaleAndMask.z) > 0.0001) {
-            float spinW = ((maskBits & (1u << 3)) != 0u) ? rawMask : 1.0;
+            float spinW = EFFECT_WEIGHT(1u << 3);
             float2 center = u.effectParams.xy;
             float2 d = uv - center;
             float ratio = max(u.waveExtra.z, 0.1);
@@ -308,7 +361,7 @@ public enum MetalShaders {
 
         // Twirl effect (bit 4)
         if (abs(u.uvScaleAndMask.w) > 0.0001) {
-            float twirlW = ((maskBits & (1u << 4)) != 0u) ? rawMask : 1.0;
+            float twirlW = EFFECT_WEIGHT(1u << 4);
             float2 center = u.effectParams.xy;
             float2 d = uv - center;
             float dist = length(d);
@@ -325,7 +378,7 @@ public enum MetalShaders {
 
         // Water waves directional sinusoidal UV distortion (bit 2)
         if (u.waveParams.z > 0.0001) {
-            float waveW = ((maskBits & (1u << 2)) != 0u) ? rawMask : 1.0;
+            float waveW = EFFECT_WEIGHT(1u << 2);
             float waveScale = max(u.waveParams.y, 0.1);
             float wavePhase = time * u.waveParams.x;
             float dir = u.waveExtra.x;
@@ -338,12 +391,34 @@ public enum MetalShaders {
             uv += perpDir * wave * u.waveParams.z * 0.025 * waveW;
         }
 
-        float2 finalSampleUV = (u.spriteUVRect.xy + uv * u.spriteUVRect.zw) * u.uvScaleAndMask.xy;
-
         float4 sampleColor;
         if (u.godraysOrigin.w > 0.5) {
             sampleColor = float4(1.0, 1.0, 1.0, 1.0);
+        } else if (u.waterflowParams.y > 0.0001 && u.effectMaskBits.y > 0u) {
+            // Dual-phase flow-map advection (Valve / Wallpaper Engine waterflow)
+            float2 flowVec = rawMaskSample.rg * 2.0 - 1.0;
+            // Attenuate where flow is near neutral (0.5, 0.5) or blue/alpha mask is zero
+            float flowMag = length(flowVec);
+            float flowMask = rawMaskSample.a;
+            float phaseOffset = 0.0;
+            if (u.waterflowParams.w > 0.5) {
+                phaseOffset = phaseTex.sample(repeatSamp, logicalUV * u.waterflowParams.z).r;
+            } else {
+                phaseOffset = fract(sin(dot(floor(logicalUV * 16.0 * u.waterflowParams.z), float2(12.9898, 78.233))) * 43758.5453);
+            }
+            float cycle = time * u.waterflowParams.x + phaseOffset;
+            float t0 = fract(cycle);
+            float t1 = fract(cycle + 0.5);
+            float blend = abs(2.0 * t0 - 1.0);
+            float amp = clamp(u.waterflowParams.y, 0.0, 0.6) * 0.18 * flowMask;
+            float2 flowDelta = (flowMag > 0.015) ? (flowVec * amp) : float2(0.0);
+            float2 uv0 = (u.spriteUVRect.xy + (uv - flowDelta * (t0 - 0.5)) * u.spriteUVRect.zw) * u.uvScaleAndMask.xy;
+            float2 uv1 = (u.spriteUVRect.xy + (uv - flowDelta * (t1 - 0.5)) * u.spriteUVRect.zw) * u.uvScaleAndMask.xy;
+            float4 c0 = tex.sample(samp, uv0);
+            float4 c1 = tex.sample(samp, uv1);
+            sampleColor = mix(c0, c1, blend);
         } else {
+            float2 finalSampleUV = (u.spriteUVRect.xy + uv * u.spriteUVRect.zw) * u.uvScaleAndMask.xy;
             sampleColor = tex.sample(samp, finalSampleUV);
         }
 
@@ -351,7 +426,7 @@ public enum MetalShaders {
 
         // Tint effect blend (bit 7)
         if (u.foliageAndTint.z > 0.0001) {
-            float tintW = ((maskBits & (1u << 7)) != 0u) ? rawMask : 1.0;
+            float tintW = EFFECT_WEIGHT(1u << 7);
             float3 tinted = rgb * u.tintColor.rgb * 1.35 + u.tintColor.rgb * 0.18;
             rgb = mix(rgb, tinted, clamp(u.foliageAndTint.z * tintW, 0.0, 1.0));
         }
@@ -372,14 +447,15 @@ public enum MetalShaders {
                 rgb += u.tintColor.rgb * shaft;
                 sampleColor.a = max(sampleColor.a, clamp(shaft * 0.85, 0.0, 1.0));
             } else {
-                // Screen-space 12-tap radial light-shaft blur for real WE image/model layers
+                // Dithered 12-tap screen-space radial light-shaft blur for real WE image/model layers
                 float2 origin = u.godraysOrigin.xy;
                 float thresh = clamp(u.maskUVScaleAndGodrays.z, 0.0, 1.0);
                 float rayLen = clamp(u.maskUVScaleAndGodrays.w, 0.0, 1.0);
-                float godraysW = ((maskBits & (1u << 8)) != 0u) ? rawMask : 1.0;
+                float godraysW = EFFECT_WEIGHT(1u << 8);
+                float jitter = (interleavedGradientNoise(in.position.xy) - 0.5) / 11.0;
                 float3 acc = float3(0.0);
                 for (int i = 0; i < 12; ++i) {
-                    float frac = float(i) / 11.0;
+                    float frac = clamp(float(i) / 11.0 + jitter, 0.0, 1.0);
                     float2 tapUV = mix(uv, origin, frac * rayLen);
                     float2 tapSampleUV = (u.spriteUVRect.xy + tapUV * u.spriteUVRect.zw) * u.uvScaleAndMask.xy;
                     float3 tapRGB = tex.sample(samp, tapSampleUV).rgb;
@@ -395,12 +471,14 @@ public enum MetalShaders {
         // Pulse (bit 6): brightness modulation for masked/opaque layers, alpha fade otherwise
         float alpha;
         if (u.shakeAndPulse.w > 0.5) {
-            float pulseW = ((maskBits & (1u << 6)) != 0u) ? rawMask : 1.0;
+            float pulseW = EFFECT_WEIGHT(1u << 6);
             rgb *= mix(1.0, u.foliageAndTint.w, pulseW);
             alpha = clamp(sampleColor.a * u.rotationAndAlpha.y, 0.0, 1.0);
         } else {
             alpha = clamp(sampleColor.a * u.rotationAndAlpha.y * u.foliageAndTint.w, 0.0, 1.0);
         }
+        #undef EFFECT_WEIGHT
+
         rgb = applyColorGrading(rgb, u.colorAdjust);
         return float4(rgb, alpha);
     }

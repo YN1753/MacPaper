@@ -86,6 +86,7 @@ public enum SceneEffectKind: String, Sendable {
     case scroll
     case shake
     case waterwaves
+    case waterflow
     case pulse
     case tint
     case foliage
@@ -133,6 +134,10 @@ public struct SceneEffect: Sendable {
     public let maskTexturePath: String?
     public let threshold: Float
     public let rayLength: Float
+    public let phaseTexturePath: String?
+    public let phaseScale: Float
+    public let power: Float
+    public let scrollDirection: Float
 
     public init(
         kind: SceneEffectKind,
@@ -158,7 +163,11 @@ public struct SceneEffect: Sendable {
         phase: Float = 0.0,
         maskTexturePath: String? = nil,
         threshold: Float = 0.65,
-        rayLength: Float = 0.45
+        rayLength: Float = 0.45,
+        phaseTexturePath: String? = nil,
+        phaseScale: Float = 1.0,
+        power: Float = 1.0,
+        scrollDirection: Float = 0.0
     ) {
         self.kind = kind
         self.visible = visible
@@ -184,6 +193,10 @@ public struct SceneEffect: Sendable {
         self.maskTexturePath = maskTexturePath
         self.threshold = threshold
         self.rayLength = rayLength
+        self.phaseTexturePath = phaseTexturePath
+        self.phaseScale = phaseScale
+        self.power = power
+        self.scrollDirection = scrollDirection
     }
 }
 
@@ -265,6 +278,7 @@ public struct SceneParticleDefinition: Sendable {
     public let drag: Float
     public let texturePath: String?
     public let additive: Bool
+    public let isRopeTrail: Bool
 
     public init(
         maxCount: Int = 120,
@@ -285,7 +299,8 @@ public struct SceneParticleDefinition: Sendable {
         turbulence: Float = 18.0,
         drag: Float = 0.02,
         texturePath: String? = nil,
-        additive: Bool = true
+        additive: Bool = true,
+        isRopeTrail: Bool = false
     ) {
         self.maxCount = maxCount
         self.rate = rate
@@ -306,6 +321,7 @@ public struct SceneParticleDefinition: Sendable {
         self.drag = drag
         self.texturePath = texturePath
         self.additive = additive
+        self.isRopeTrail = isRopeTrail
     }
 }
 
@@ -790,7 +806,9 @@ public final class SceneDocument: @unchecked Sendable {
     private static func parseEffect(_ dict: [String: Any]) -> SceneEffect? {
         let rawType = (firstNonEmptyString(dict["file"], dict["type"], dict["name"]) ?? "").lowercased()
         let kind: SceneEffectKind
-        if rawType.contains("scroll") {
+        if rawType.contains("waterflow") || rawType.contains("effects/waterflow") {
+            kind = .waterflow
+        } else if rawType.contains("scroll") {
             kind = .scroll
         } else if rawType.contains("shake") {
             kind = .shake
@@ -812,9 +830,10 @@ public final class SceneDocument: @unchecked Sendable {
             return nil
         }
 
-        // Merge constantshadervalues and locate mask textures across ALL passes
+        // Merge constantshadervalues and locate mask/phase textures across ALL passes
         var params = dict
         var maskTexturePath: String?
+        var phaseTexturePath: String?
         if let passes = dict["passes"] as? [[String: Any]] {
             for pass in passes {
                 if let constants = pass["constantshadervalues"] as? [String: Any] {
@@ -822,15 +841,18 @@ public final class SceneDocument: @unchecked Sendable {
                         params[k] = v
                     }
                 }
-                if maskTexturePath == nil, let textures = pass["textures"] as? [Any], textures.count >= 2 {
+                if let textures = pass["textures"] as? [Any], textures.count >= 2 {
                     var fallbackMask: String?
                     for idx in 1..<textures.count {
                         if let candidate = firstNonEmptyString(textures[idx]) {
-                            if candidate.lowercased().contains("masks/") {
-                                maskTexturePath = candidate
-                                break
-                            }
-                            if fallbackMask == nil {
+                            let lower = candidate.lowercased()
+                            if lower.contains("phase") {
+                                if phaseTexturePath == nil { phaseTexturePath = candidate }
+                            } else if lower.contains("masks/") {
+                                if maskTexturePath == nil { maskTexturePath = candidate }
+                            } else if idx == 2 && kind == .waterflow && phaseTexturePath == nil {
+                                phaseTexturePath = candidate
+                            } else if fallbackMask == nil {
                                 fallbackMask = candidate
                             }
                         }
@@ -846,14 +868,18 @@ public final class SceneDocument: @unchecked Sendable {
         }
 
         let visible = parseBoolBinding(params["visible"], default: true)
-        let defaultSpeed: Float = (kind == .godrays || kind == .spin || kind == .twirl) ? 0.0 : 1.0
-        let speed = parseFloatBinding(params["speed"] ?? params["g_speed"], default: defaultSpeed)
+        let defaultSpeed: Float = (kind == .godrays || kind == .spin || kind == .twirl) ? 0.0 : (kind == .waterflow ? 0.2 : 1.0)
+        let speedRaw = (kind == .foliage)
+            ? (params["speeduv"] ?? params["speed"] ?? params["g_speed"])
+            : (params["speed"] ?? params["g_speed"])
+        let speed = parseFloatBinding(speedRaw, default: defaultSpeed)
         let speedX = floatValue(params["speedx"] ?? params["g_speedx"] ?? params["scrollx"]) ?? 0
         let speedY = floatValue(params["speedy"] ?? params["g_speedy"] ?? params["scrolly"]) ?? 0
         let defaultStrength: Float
         switch kind {
         case .tint: defaultStrength = 0.5
         case .waterwaves: defaultStrength = 0.12
+        case .waterflow: defaultStrength = 0.15
         case .godrays: defaultStrength = 0.35
         default: defaultStrength = 1.0
         }
@@ -879,6 +905,9 @@ public final class SceneDocument: @unchecked Sendable {
         let phase = floatValue(params["phase"]) ?? 0.0
         let threshold = floatValue(params["threshold"] ?? params["g_threshold"]) ?? 0.65
         let rayLength = floatValue(params["length"] ?? params["g_length"]) ?? 0.45
+        let phaseScale = floatValue(params["phasescale"] ?? params["g_phasescale"]) ?? 1.0
+        let power = floatValue(params["power"] ?? params["g_power"]) ?? 1.0
+        let scrollDirection = floatValue(params["scrolldirection"] ?? params["g_scrolldirection"]) ?? 0.0
 
         return SceneEffect(
             kind: kind,
@@ -904,7 +933,11 @@ public final class SceneDocument: @unchecked Sendable {
             phase: phase,
             maskTexturePath: maskTexturePath,
             threshold: threshold,
-            rayLength: rayLength
+            rayLength: rayLength,
+            phaseTexturePath: phaseTexturePath,
+            phaseScale: phaseScale,
+            power: power,
+            scrollDirection: scrollDirection
         )
     }
 
@@ -1086,6 +1119,15 @@ public final class SceneDocument: @unchecked Sendable {
             }
         }
 
+        // Detect ropetrail renderer for velocity-aligned streak particles
+        var isRopeTrail = false
+        if let renderers = dict["renderer"] as? [[String: Any]],
+           let firstRenderer = renderers.first,
+           let rName = stringValue(firstRenderer["name"])?.lowercased(),
+           rName.contains("rope") || rName.contains("trail") {
+            isRopeTrail = true
+        }
+
         return SceneParticleDefinition(
             maxCount: max(1, min(maxCount, 4096)),
             rate: rate,
@@ -1105,7 +1147,8 @@ public final class SceneDocument: @unchecked Sendable {
             turbulence: turbulence,
             drag: drag,
             texturePath: texturePath,
-            additive: additive
+            additive: additive,
+            isRopeTrail: isRopeTrail
         )
     }
 

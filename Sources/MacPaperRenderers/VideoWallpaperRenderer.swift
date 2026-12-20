@@ -12,8 +12,14 @@ private final class VideoCleanupBox: @unchecked Sendable {
     var player: AVQueuePlayer?
     var looper: AVPlayerLooper?
     var observations: [NSKeyValueObservation] = []
+    var currentItemStatusObservation: NSKeyValueObservation?
+    var readyForDisplayObservation: NSKeyValueObservation?
 
     func invalidate() {
+        currentItemStatusObservation?.invalidate()
+        currentItemStatusObservation = nil
+        readyForDisplayObservation?.invalidate()
+        readyForDisplayObservation = nil
         for obs in observations {
             obs.invalidate()
         }
@@ -35,6 +41,8 @@ public final class VideoWallpaperRenderer: NSObject, WallpaperRenderer {
     public let view: NSView
     public var onVideoDidEnd: (() -> Void)?
     public var onPlaybackFailed: ((String) -> Void)?
+    public var onReadyForDisplay: (() -> Void)?
+    public private(set) var isReadyForDisplay: Bool = false
 
     private let hostView: VideoLayerHostView
     private let asset: AVURLAsset
@@ -56,6 +64,7 @@ public final class VideoWallpaperRenderer: NSObject, WallpaperRenderer {
     private var saturation: Double = 1.0
     private var isTornDown: Bool = false
     private var didReportFailure: Bool = false
+    private var isHDRContent: Bool = false
 
     private var cachedSnapshot: NSImage?
     private var isSnapshotInFlight: Bool = false
@@ -65,8 +74,9 @@ public final class VideoWallpaperRenderer: NSObject, WallpaperRenderer {
     }
 
     public var currentFPS: Double {
-        guard !isPaused, !isTornDown, !didReportFailure else { return 0 }
-        let effectiveRate = max(0.1, playbackRate)
+        guard !isPaused, !isTornDown, !didReportFailure, isReadyForDisplay else { return 0 }
+        guard player.timeControlStatus == .playing else { return 0 }
+        let effectiveRate = max(0.1, Double(player.rate > 0 ? player.rate : Float(playbackRate)))
         let raw = nominalFPS * effectiveRate
         if fpsLimit > 0 {
             return min(raw, Double(fpsLimit))
@@ -110,6 +120,9 @@ public final class VideoWallpaperRenderer: NSObject, WallpaperRenderer {
         let layer = AVPlayerLayer(player: queuePlayer)
         layer.backgroundColor = NSColor.black.cgColor
         layer.videoGravity = Self.videoGravity(for: fillMode)
+        layer.isOpaque = true
+        layer.shouldRasterize = false
+        layer.drawsAsynchronously = false
         self.playerLayer = layer
 
         let host = VideoLayerHostView(playerLayer: layer, fillMode: fillMode)
@@ -122,6 +135,18 @@ public final class VideoWallpaperRenderer: NSObject, WallpaperRenderer {
         self.lastLoopCount = playerLooper.loopCount
         cleanupBox.player = queuePlayer
         cleanupBox.looper = playerLooper
+
+        let readyObs = layer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] observedLayer, _ in
+            let ready = observedLayer.isReadyForDisplay
+            Task { @MainActor [weak self] in
+                guard let self, !self.isTornDown, ready, !self.isReadyForDisplay else { return }
+                self.isReadyForDisplay = true
+                let cb = self.onReadyForDisplay
+                self.onReadyForDisplay = nil
+                cb?()
+            }
+        }
+        cleanupBox.readyForDisplayObservation = readyObs
 
         let loopObs = playerLooper.observe(\.loopCount, options: [.new]) { [weak self] looper, _ in
             let newCount = looper.loopCount
@@ -147,20 +172,24 @@ public final class VideoWallpaperRenderer: NSObject, WallpaperRenderer {
         }
         cleanupBox.observations.append(looperStatusObs)
 
+        // Replace a single status observation per currentItem so AVPlayerLooper never leaks observers across loops.
         let itemObs = queuePlayer.observe(\.currentItem, options: [.initial, .new]) { [weak self] qPlayer, _ in
-            guard let item = qPlayer.currentItem else { return }
-            let statusObs = item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
-                let status = observedItem.status
-                let errText = observedItem.error?.localizedDescription
-                Task { @MainActor [weak self] in
-                    guard let self, !self.isTornDown else { return }
-                    if status == .failed {
-                        self.reportFailure(errText ?? "Failed to decode video \(videoURL.lastPathComponent).")
+            let nextItem = qPlayer.currentItem
+            Task { @MainActor [weak self] in
+                guard let self, !self.isTornDown else { return }
+                self.cleanupBox.currentItemStatusObservation?.invalidate()
+                self.cleanupBox.currentItemStatusObservation = nil
+                guard let item = nextItem else { return }
+                self.cleanupBox.currentItemStatusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
+                    let status = observedItem.status
+                    let errText = observedItem.error?.localizedDescription
+                    Task { @MainActor [weak self] in
+                        guard let self, !self.isTornDown else { return }
+                        if status == .failed {
+                            self.reportFailure(errText ?? "Failed to decode video \(videoURL.lastPathComponent).")
+                        }
                     }
                 }
-            }
-            Task { @MainActor [weak self] in
-                self?.cleanupBox.observations.append(statusObs)
             }
         }
         cleanupBox.observations.append(itemObs)
@@ -268,8 +297,10 @@ public final class VideoWallpaperRenderer: NSObject, WallpaperRenderer {
     public func teardown() {
         guard !isTornDown else { return }
         isTornDown = true
+        isReadyForDisplay = false
         onVideoDidEnd = nil
         onPlaybackFailed = nil
+        onReadyForDisplay = nil
         cleanupBox.invalidate()
         playerLayer.player = nil
         playerLayer.filters = nil
@@ -308,6 +339,7 @@ public final class VideoWallpaperRenderer: NSObject, WallpaperRenderer {
             let nominal = try await track.load(.nominalFrameRate)
             let size = try await track.load(.naturalSize)
             let transform = try await track.load(.preferredTransform)
+            let isHDR = await Self.detectHDR(track: track)
             let transformed = size.applying(transform)
             let resolvedSize = CGSize(width: abs(transformed.width), height: abs(transformed.height))
             guard !isTornDown else { return }
@@ -318,11 +350,41 @@ public final class VideoWallpaperRenderer: NSObject, WallpaperRenderer {
                 naturalVideoSize = resolvedSize
                 hostView.updateFillMode(fillMode, naturalSize: resolvedSize)
             }
+            self.isHDRContent = isHDR
+            if #available(macOS 26.0, *) {
+                // Handled automatically by AVPlayerLayer / EDR display compositor.
+                _ = isHDR
+            }
+            if isHDR {
+                let potEDR = hostView.window?.screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0
+                if potEDR > 1.0 {
+                    playerLayer.wantsExtendedDynamicRangeContent = true
+                }
+            }
             refreshSnapshotInBackground()
         } catch {
             guard !isTornDown else { return }
             reportFailure("Failed to load video metadata for \(videoURL.lastPathComponent): \(error.localizedDescription)")
         }
+    }
+
+    private static func detectHDR(track: AVAssetTrack) async -> Bool {
+        if (try? await track.load(.mediaCharacteristics))?.contains(.containsHDRVideo) == true {
+            return true
+        }
+        guard let descriptions = try? await track.load(.formatDescriptions) else {
+            return false
+        }
+        for desc in descriptions {
+            if let ext = CMFormatDescriptionGetExtensions(desc) as? [String: Any],
+               let transfer = ext[kCMFormatDescriptionExtension_TransferFunction as String] as? String {
+                if transfer == (kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String) ||
+                    transfer == (kCVImageBufferTransferFunction_ITU_R_2100_HLG as String) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private func applyColorControlsIfNeeded() {
@@ -374,6 +436,8 @@ public final class WebVideoFallbackRenderer: NSObject, WallpaperRenderer, WKNavi
     public let view: NSView
     public var onVideoDidEnd: (() -> Void)?
     public var onPlaybackFailed: ((String) -> Void)?
+    public var onReadyForDisplay: (() -> Void)?
+    public private(set) var isReadyForDisplay: Bool = false
 
     private let webView: WKWebView
     private let schemeHandler: MacPaperSchemeHandler
@@ -390,11 +454,12 @@ public final class WebVideoFallbackRenderer: NSObject, WallpaperRenderer, WKNavi
     private var saturation: Double = 1.0
     private var isPageLoaded: Bool = false
     private var isTornDown: Bool = false
+    private var didAttemptCrashReload: Bool = false
     private var cachedSnapshot: NSImage?
     private var isSnapshotInFlight: Bool = false
 
     public var currentFPS: Double {
-        guard !isPaused, !isTornDown else { return 0 }
+        guard !isPaused, !isTornDown, isPageLoaded else { return 0 }
         return Double(max(1, fpsLimit > 0 ? fpsLimit : 30))
     }
 
@@ -406,7 +471,8 @@ public final class WebVideoFallbackRenderer: NSObject, WallpaperRenderer, WKNavi
         muted: Bool = true,
         paused: Bool = false,
         playbackRate: Double = 1.0,
-        fpsLimit: Int = 60
+        fpsLimit: Int = 60,
+        initialSize: CGSize = CGSize(width: 1280, height: 720)
     ) {
         let resolvedVideo = videoURL.standardizedFileURL.resolvingSymlinksInPath()
         let rootDir = resolvedVideo.deletingLastPathComponent()
@@ -433,13 +499,16 @@ public final class WebVideoFallbackRenderer: NSObject, WallpaperRenderer, WKNavi
         let userContent = WKUserContentController()
         config.userContentController = userContent
 
-        let web = WKWebView(frame: .zero, configuration: config)
+        let safeSize = CGSize(width: max(1, initialSize.width), height: max(1, initialSize.height))
+        let web = WKWebView(frame: NSRect(origin: .zero, size: safeSize), configuration: config)
         web.setValue(false, forKey: "drawsBackground")
         web.allowsBackForwardNavigationGestures = false
         web.allowsMagnification = false
         web.wantsLayer = true
         web.layer?.isOpaque = true
         web.layer?.backgroundColor = NSColor.black.cgColor
+        web.layer?.shouldRasterize = false
+        web.layer?.drawsAsynchronously = false
         self.webView = web
         self.view = web
 
@@ -447,7 +516,15 @@ public final class WebVideoFallbackRenderer: NSObject, WallpaperRenderer, WKNavi
 
         userContent.add(self, name: "macpaperVideo")
         web.navigationDelegate = self
-        web.loadHTMLString(Self.playerHTML(src: videoAssetURL.absoluteString, objectFit: Self.objectFit(for: fillMode), muted: muted, paused: paused), baseURL: videoAssetURL.deletingLastPathComponent())
+        web.loadHTMLString(
+            Self.playerHTML(
+                src: videoAssetURL.absoluteString,
+                objectFit: Self.objectFit(for: fillMode),
+                muted: muted,
+                paused: paused
+            ),
+            baseURL: videoAssetURL.deletingLastPathComponent()
+        )
     }
 
     public func setPaused(_ paused: Bool) {
@@ -537,8 +614,10 @@ public final class WebVideoFallbackRenderer: NSObject, WallpaperRenderer, WKNavi
         guard !isTornDown else { return }
         isTornDown = true
         isPageLoaded = false
+        isReadyForDisplay = false
         onVideoDidEnd = nil
         onPlaybackFailed = nil
+        onReadyForDisplay = nil
         schemeHandler.cancelAllTasks()
         webView.stopLoading()
         webView.navigationDelegate = nil
@@ -550,6 +629,7 @@ public final class WebVideoFallbackRenderer: NSObject, WallpaperRenderer, WKNavi
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard !isTornDown else { return }
         isPageLoaded = true
+        didAttemptCrashReload = false
         syncAudio()
         setPlaybackRate(playbackRate)
         setFillMode(fillMode)
@@ -558,18 +638,41 @@ public final class WebVideoFallbackRenderer: NSObject, WallpaperRenderer, WKNavi
     }
 
     public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard !isTornDown else { return }
         let nsError = error as NSError
         guard nsError.code != NSURLErrorCancelled else { return }
         onPlaybackFailed?("WebM video failed: \(error.localizedDescription)")
     }
 
+    public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard !isTornDown else { return }
+        let nsError = error as NSError
+        guard nsError.code != NSURLErrorCancelled else { return }
+        onPlaybackFailed?("WebM video provisional load failed: \(error.localizedDescription)")
+    }
+
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        onPlaybackFailed?("WebM video decoder process terminated.")
+        guard !isTornDown else { return }
+        isPageLoaded = false
+        isReadyForDisplay = false
+        if !didAttemptCrashReload {
+            didAttemptCrashReload = true
+            webView.reload()
+        } else {
+            onPlaybackFailed?("WebM video decoder process terminated repeatedly.")
+        }
     }
 
     public func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard !isTornDown, let body = message.body as? String else { return }
-        if body == "loop" {
+        if body == "ready" {
+            if !isReadyForDisplay {
+                isReadyForDisplay = true
+                let cb = onReadyForDisplay
+                onReadyForDisplay = nil
+                cb?()
+            }
+        } else if body == "loop" {
             onVideoDidEnd?()
         } else if body.hasPrefix("error:") {
             onPlaybackFailed?(String(body.dropFirst(6)))
@@ -622,6 +725,15 @@ public final class WebVideoFallbackRenderer: NSObject, WallpaperRenderer, WKNavi
         (function(){
           var v = document.getElementById('v');
           var lastTime = 0;
+          var readySent = false;
+          function notifyReady() {
+            if (!readySent) {
+              readySent = true;
+              window.webkit.messageHandlers.macpaperVideo.postMessage('ready');
+            }
+          }
+          v.addEventListener('loadeddata', notifyReady);
+          v.addEventListener('canplay', notifyReady);
           v.addEventListener('timeupdate', function() {
             if (v.currentTime + 0.5 < lastTime) {
               window.webkit.messageHandlers.macpaperVideo.postMessage('loop');
@@ -655,6 +767,8 @@ private final class VideoLayerHostView: NSView {
         self.layer?.isOpaque = true
         self.layer?.backgroundColor = NSColor.black.cgColor
         self.layer?.masksToBounds = true
+        self.layer?.shouldRasterize = false
+        self.layer?.drawsAsynchronously = false
         self.layer?.addSublayer(playerLayer)
     }
 

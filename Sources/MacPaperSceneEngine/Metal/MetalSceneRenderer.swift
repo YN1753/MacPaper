@@ -56,16 +56,21 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
     private let nearestRepeatSampler: MTLSamplerState?
     private let backgroundPipeline: MTLRenderPipelineState
     private let layerPipelines: [SceneBlendMode: MTLRenderPipelineState]
+    private let premultipliedTranslucentPipeline: MTLRenderPipelineState
     private let particlePipeline: MTLRenderPipelineState
     private let particleAdditivePipeline: MTLRenderPipelineState
     private let pixelFormat: MTLPixelFormat
 
-    // Triple-buffered uniform rings
+    // Triple-buffered uniform rings (plus dedicated offscreen ring slot so snapshots never clobber live draw)
     private let frameSemaphore = DispatchSemaphore(value: inFlightCount)
     private var frameSlotIndex = 0
     private var bgUniformBuffers: [MTLBuffer] = []
     private var layerUniformBuffers: [MTLBuffer] = []
     private var particleGlobalBuffers: [MTLBuffer] = []
+    private let offscreenLock = NSLock()
+    private let offscreenBGUniformBuffer: MTLBuffer?
+    private let offscreenLayerUniformBuffer: MTLBuffer?
+    private let offscreenParticleGlobalBuffer: MTLBuffer?
 
     // Dynamic scene state
     private var particleSystems: [String: ParticleSystem] = [:]
@@ -129,10 +134,12 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
         self.textureCache = TextureCache(device: device)
         self.maxLayersPerFrame = max(256, document.layers.count)
 
-        // Samplers (honoring TEXFlags.clampUVs and TEXFlags.noInterpolation)
+        // Samplers (trilinear mip filtering + anisotropy on linear samplers)
         let linearClampDesc = MTLSamplerDescriptor()
         linearClampDesc.minFilter = .linear
         linearClampDesc.magFilter = .linear
+        linearClampDesc.mipFilter = .linear
+        linearClampDesc.maxAnisotropy = 4
         linearClampDesc.sAddressMode = .clampToEdge
         linearClampDesc.tAddressMode = .clampToEdge
         self.linearClampSampler = device.makeSamplerState(descriptor: linearClampDesc)
@@ -140,6 +147,8 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
         let linearRepeatDesc = MTLSamplerDescriptor()
         linearRepeatDesc.minFilter = .linear
         linearRepeatDesc.magFilter = .linear
+        linearRepeatDesc.mipFilter = .linear
+        linearRepeatDesc.maxAnisotropy = 4
         linearRepeatDesc.sAddressMode = .repeat
         linearRepeatDesc.tAddressMode = .repeat
         self.linearRepeatSampler = device.makeSamplerState(descriptor: linearRepeatDesc)
@@ -227,7 +236,24 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
         }
         self.layerPipelines = pipelines
 
-        // Particle pipelines
+        // Premultiplied translucent pipeline (prevents double-premultiply dark halos on PNG/JPEG/Text layers)
+        let premultDesc = MTLRenderPipelineDescriptor()
+        premultDesc.label = "MacPaper.LayerPipeline.translucentPremultiplied"
+        premultDesc.vertexFunction = layerVert
+        premultDesc.fragmentFunction = layerFrag
+        if let att = premultDesc.colorAttachments[0] {
+            att.pixelFormat = pixelFormat
+            att.isBlendingEnabled = true
+            att.sourceRGBBlendFactor = .one
+            att.destinationRGBBlendFactor = .oneMinusSourceAlpha
+            att.rgbBlendOperation = .add
+            att.sourceAlphaBlendFactor = .one
+            att.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            att.alphaBlendOperation = .add
+        }
+        self.premultipliedTranslucentPipeline = try device.makeRenderPipelineState(descriptor: premultDesc)
+
+        // Particle pipelines (procedural sprites are premultiplied/soft)
         let partDesc = MTLRenderPipelineDescriptor()
         partDesc.label = "MacPaper.ParticlePipeline"
         partDesc.vertexFunction = partVert
@@ -273,6 +299,9 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
                 particleGlobalBuffers.append(partBuf)
             }
         }
+        self.offscreenBGUniformBuffer = device.makeBuffer(length: MemoryLayout<BackgroundUniforms>.stride, options: [.storageModeShared])
+        self.offscreenLayerUniformBuffer = device.makeBuffer(length: alignedLayerStride * self.maxLayersPerFrame, options: [.storageModeShared])
+        self.offscreenParticleGlobalBuffer = device.makeBuffer(length: MemoryLayout<ParticleGlobalUniforms>.stride, options: [.storageModeShared])
 
         // Formatters
         let f24 = DateFormatter()
@@ -531,14 +560,22 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
             alpha: 1.0
         )
 
-        elapsedTime += Double(advanceSeconds)
-        encodeScene(
-            into: commandBuffer,
-            renderPassDescriptor: rpd,
-            viewportSize: CGSize(width: width, height: height),
-            dt: advanceSeconds,
-            slotIndex: 0
-        )
+        offscreenLock.lock()
+        defer { offscreenLock.unlock() }
+        if let bgBuf = offscreenBGUniformBuffer,
+           let layerBuf = offscreenLayerUniformBuffer,
+           let partBuf = offscreenParticleGlobalBuffer {
+            elapsedTime += Double(advanceSeconds)
+            encodeScene(
+                into: commandBuffer,
+                renderPassDescriptor: rpd,
+                viewportSize: CGSize(width: width, height: height),
+                dt: advanceSeconds,
+                bgBuffer: bgBuf,
+                layerBuffer: layerBuf,
+                particleGlobalBuf: partBuf
+            )
+        }
 
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
@@ -582,8 +619,30 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
     ) {
         guard slotIndex < bgUniformBuffers.count,
               slotIndex < layerUniformBuffers.count,
-              slotIndex < particleGlobalBuffers.count,
-              let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
+              slotIndex < particleGlobalBuffers.count else {
+            return
+        }
+        encodeScene(
+            into: commandBuffer,
+            renderPassDescriptor: renderPassDescriptor,
+            viewportSize: viewportSize,
+            dt: dt,
+            bgBuffer: bgUniformBuffers[slotIndex],
+            layerBuffer: layerUniformBuffers[slotIndex],
+            particleGlobalBuf: particleGlobalBuffers[slotIndex]
+        )
+    }
+
+    private func encodeScene(
+        into commandBuffer: MTLCommandBuffer,
+        renderPassDescriptor: MTLRenderPassDescriptor,
+        viewportSize: CGSize,
+        dt: Float,
+        bgBuffer: MTLBuffer,
+        layerBuffer: MTLBuffer,
+        particleGlobalBuf: MTLBuffer
+    ) {
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
             return
         }
         encoder.label = "MacPaper.ScenePass"
@@ -605,21 +664,48 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
         let colorAdj = SIMD4<Float>(brightness, contrast, saturation, viewAspect)
         let t = Float(elapsedTime)
 
-        // 1. Background Pass
-        var bgUniform = BackgroundUniforms(
-            clearColor: SIMD4<Float>(document.camera.clearColor, t),
-            colorAdjust: colorAdj,
-            parallax: SIMD4<Float>(smoothedMouse.x * parallaxStrength, smoothedMouse.y * parallaxStrength, 0, 0)
-        )
-        memcpy(bgUniformBuffers[slotIndex].contents(), &bgUniform, MemoryLayout<BackgroundUniforms>.stride)
-        encoder.setRenderPipelineState(backgroundPipeline)
-        encoder.setFragmentBuffer(bgUniformBuffers[slotIndex], offset: 0, index: 0)
-        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        // Track redundant Metal state binds across consecutive layers
+        var lastPipeline: MTLRenderPipelineState?
+        var lastSampler0: MTLSamplerState?
+        var lastSampler1: MTLSamplerState?
+        var lastSampler2: MTLSamplerState?
+        var layerBufferBound = false
+
+        // Skip redundant fullscreen background pass when layer 0 is opaque and covers the entire viewport
+        let firstDrawableLayer = document.layers.first { l in
+            l.visible.resolve(using: properties) && l.soundTracks.isEmpty && !(l.kind == .solid && (l.scale.x == 0 || l.scale.y == 0))
+        }
+        let skipBackgroundPass: Bool = {
+            guard let first = firstDrawableLayer,
+                  first.kind == .image || first.kind == .model,
+                  first.texturePath != nil,
+                  first.blendMode == .normal || first.alpha.resolve(using: properties) >= 0.999,
+                  abs(first.angles.z) < 0.001,
+                  first.effects.allSatisfy({ $0.kind != .waterwaves && $0.kind != .waterflow && $0.kind != .foliage && $0.kind != .spin && $0.kind != .twirl }) else {
+                return false
+            }
+            let cx = ((first.origin.x / orthoW) * 2.0 - 1.0) * fitScale.x
+            let cy = ((first.origin.y / orthoH) * 2.0 - 1.0) * fitScale.y
+            let hw = (first.size.x * first.scale.x * 0.5 / orthoW) * 2.0 * fitScale.x
+            let hh = (first.size.y * first.scale.y * 0.5 / orthoH) * 2.0 * fitScale.y
+            return (cx - hw <= -0.99) && (cx + hw >= 0.99) && (cy - hh <= -0.99) && (cy + hh >= 0.99)
+        }()
+
+        if !skipBackgroundPass {
+            var bgUniform = BackgroundUniforms(
+                clearColor: SIMD4<Float>(document.camera.clearColor, t),
+                colorAdjust: colorAdj,
+                parallax: SIMD4<Float>(smoothedMouse.x * parallaxStrength, smoothedMouse.y * parallaxStrength, 0, 0)
+            )
+            memcpy(bgBuffer.contents(), &bgUniform, MemoryLayout<BackgroundUniforms>.stride)
+            encoder.setRenderPipelineState(backgroundPipeline)
+            lastPipeline = backgroundPipeline
+            encoder.setFragmentBuffer(bgBuffer, offset: 0, index: 0)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        }
 
         // 2. Layers & Particles
         let alignedLayerStride = (MemoryLayout<LayerUniforms>.stride + 255) & ~255
-        let layerBuffer = layerUniformBuffers[slotIndex]
-        let particleGlobalBuf = particleGlobalBuffers[slotIndex]
         var pGlobal = ParticleGlobalUniforms(colorAdjust: colorAdj)
         memcpy(particleGlobalBuf.contents(), &pGlobal, MemoryLayout<ParticleGlobalUniforms>.stride)
 
@@ -637,6 +723,7 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
                 let density = resolveParticleDensity(for: system.definition)
                 let speed = resolveGlobalSpeed(for: system.definition.speed)
                 let pColor = system.definition.color.resolve(using: properties)
+                let resolvedRate = system.definition.rate.userKey.flatMap { properties[$0]?.numberValue }.map { Float($0) }
 
                 let resolvedParticleTex = system.definition.texturePath
                     .flatMap { textureCache.texture(forPath: $0, in: document) }
@@ -651,22 +738,30 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
                     speedScale: speed,
                     baseColor: pColor,
                     maxSizeOverride: usingFallbackParticleTex ? 48.0 : nil,
-                    alphaScale: usingFallbackParticleTex ? 0.35 : 1.0
+                    alphaScale: usingFallbackParticleTex ? 0.35 : 1.0,
+                    rateOverride: resolvedRate,
+                    emitterScale: SIMD2<Float>(layer.scale.x, layer.scale.y)
                 )
 
                 if system.activeCount > 0 {
                     let tex = resolvedParticleTex
-                        ?? textureCache.defaultParticleTexture
+                        ?? textureCache.proceduralParticleTexture(for: system.definition.texturePath)
                         ?? textureCache.fallbackWhiteTexture
 
-                    encoder.setRenderPipelineState(system.definition.additive ? particleAdditivePipeline : particlePipeline)
+                    let pPipe = system.definition.additive ? particleAdditivePipeline : particlePipeline
+                    if lastPipeline !== pPipe {
+                        encoder.setRenderPipelineState(pPipe)
+                        lastPipeline = pPipe
+                    }
                     encoder.setVertexBuffer(instBuf, offset: 0, index: 0)
+                    layerBufferBound = false
                     encoder.setFragmentBuffer(particleGlobalBuf, offset: 0, index: 1)
                     if let tex {
                         encoder.setFragmentTexture(tex, index: 0)
                     }
-                    if let sampler = linearClampSampler {
+                    if let sampler = linearClampSampler, lastSampler0 !== sampler {
                         encoder.setFragmentSamplerState(sampler, index: 0)
+                        lastSampler0 = sampler
                     }
                     encoder.drawPrimitives(
                         type: .triangleStrip,
@@ -688,33 +783,60 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
             var texInfo: CachedTextureInfo?
             var texture: MTLTexture?
             var isSolid = false
+            var isPremultiplied = false
             if layer.kind == .text, let textDef = layer.textDefinition {
                 let displayText = resolveText(textDef)
                 let textColor = textDef.color.resolve(using: properties)
+                let textScale = CGFloat(min(max(Float(drawableScale), 1.0), 2.0))
+                let canvasW = min(2048, CGFloat(max(layer.size.x, 300)) * textScale)
+                let canvasH = min(1024, CGFloat(max(layer.size.y, 140)) * textScale)
                 texture = textureCache.textureForText(
                     layerID: layer.id,
                     text: displayText,
                     fontName: textDef.fontName,
-                    fontSize: CGFloat(textDef.fontSize),
+                    fontSize: CGFloat(textDef.fontSize) * textScale,
                     color: textColor,
-                    canvasSize: CGSize(width: CGFloat(max(layer.size.x, 300)), height: CGFloat(max(layer.size.y, 140)))
+                    canvasSize: CGSize(width: canvasW, height: canvasH)
                 )
+                isPremultiplied = true
             } else if layer.kind == .solid {
                 isSolid = true
                 texture = textureCache.fallbackWhiteTexture
             } else if let texPath = layer.texturePath {
                 texInfo = textureCache.textureInfo(forPath: texPath, in: document)
                 texture = texInfo?.texture
+                isPremultiplied = texInfo?.isPremultiplied ?? false
             }
 
             guard let boundTexture = texture ?? textureCache.fallbackWhiteTexture else { continue }
 
-            // Resolve optional effect mask texture (e.g. masks/waterwaves_mask_*.tex) preserving mask uvScale
-            let maskPath = layer.effects.first(where: { $0.maskTexturePath != nil && $0.visible.resolve(using: properties) })?.maskTexturePath
-            let maskTexInfo = maskPath.flatMap { textureCache.textureInfo(forPath: $0, in: document) }
+            // Single-pass resolution of active effects, distinct primary/secondary masks, waterflow phase texture, and scroll flag
+            var primaryMaskPath: String?
+            var secondaryMaskPath: String?
+            var phaseTexPath: String?
+            var hasScroll = false
+            for effect in layer.effects {
+                guard effect.visible.resolve(using: properties) else { continue }
+                if effect.kind == .scroll { hasScroll = true }
+                if let p = effect.phaseTexturePath, phaseTexPath == nil {
+                    phaseTexPath = p
+                }
+                if let mp = effect.maskTexturePath {
+                    if primaryMaskPath == nil {
+                        primaryMaskPath = mp
+                    } else if secondaryMaskPath == nil && PKGArchive.normalizePath(mp) != PKGArchive.normalizePath(primaryMaskPath!) {
+                        secondaryMaskPath = mp
+                    }
+                }
+            }
+
+            let maskTexInfo = primaryMaskPath.flatMap { textureCache.textureInfo(forPath: $0, in: document) }
+            let secondaryMaskTexInfo = secondaryMaskPath.flatMap { textureCache.textureInfo(forPath: $0, in: document) }
+            let phaseTexInfo = phaseTexPath.flatMap { textureCache.textureInfo(forPath: $0, in: document) }
 
             let uvScale = texInfo?.uvScale ?? SIMD2<Float>(1, 1)
             let maskUVScale = maskTexInfo?.uvScale ?? SIMD2<Float>(1, 1)
+            let secondaryMaskUVScale = secondaryMaskTexInfo?.uvScale ?? SIMD2<Float>(1, 1)
             let spriteUVRect = resolveSpriteUVRect(for: texInfo, time: t)
 
             let uniforms = buildLayerUniforms(
@@ -729,8 +851,13 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
                 colorAdjust: colorAdj,
                 uvScale: uvScale,
                 maskUVScale: maskUVScale,
+                secondaryMaskUVScale: secondaryMaskUVScale,
+                primaryMaskPath: primaryMaskPath,
+                secondaryMaskPath: secondaryMaskPath,
                 spriteUVRect: spriteUVRect,
-                hasMask: maskTexInfo != nil
+                hasMask: maskTexInfo != nil,
+                hasSecondaryMask: secondaryMaskTexInfo != nil,
+                hasPhaseTex: phaseTexInfo != nil
             )
 
             let offset = layerUniformSlot * alignedLayerStride
@@ -738,20 +865,45 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
             var uCopy = uniforms
             memcpy(dst, &uCopy, MemoryLayout<LayerUniforms>.stride)
 
-            let pipeline = layerPipelines[layer.blendMode] ?? layerPipelines[.translucent]!
-            encoder.setRenderPipelineState(pipeline)
-            encoder.setVertexBuffer(layerBuffer, offset: offset, index: 0)
-            encoder.setFragmentBuffer(layerBuffer, offset: offset, index: 0)
+            let pipeline: MTLRenderPipelineState
+            if layer.blendMode == .translucent && isPremultiplied {
+                pipeline = premultipliedTranslucentPipeline
+            } else {
+                pipeline = layerPipelines[layer.blendMode] ?? layerPipelines[.translucent]!
+            }
+            if lastPipeline !== pipeline {
+                encoder.setRenderPipelineState(pipeline)
+                lastPipeline = pipeline
+            }
+            if layerBufferBound {
+                encoder.setVertexBufferOffset(offset, index: 0)
+                encoder.setFragmentBufferOffset(offset, index: 0)
+            } else {
+                encoder.setVertexBuffer(layerBuffer, offset: offset, index: 0)
+                encoder.setFragmentBuffer(layerBuffer, offset: offset, index: 0)
+                layerBufferBound = true
+            }
             encoder.setFragmentTexture(boundTexture, index: 0)
             if let maskTex = maskTexInfo?.texture ?? textureCache.fallbackWhiteTexture {
                 encoder.setFragmentTexture(maskTex, index: 1)
             }
-            if let maskSamp = linearClampSampler {
+            if let phaseTex = phaseTexInfo?.texture ?? textureCache.fallbackWhiteTexture {
+                encoder.setFragmentTexture(phaseTex, index: 2)
+            }
+            if let secMaskTex = secondaryMaskTexInfo?.texture ?? textureCache.fallbackWhiteTexture {
+                encoder.setFragmentTexture(secMaskTex, index: 3)
+            }
+            if let maskSamp = linearClampSampler, lastSampler1 !== maskSamp {
                 encoder.setFragmentSamplerState(maskSamp, index: 1)
+                lastSampler1 = maskSamp
+            }
+            if let repSamp = linearRepeatSampler, lastSampler2 !== repSamp {
+                encoder.setFragmentSamplerState(repSamp, index: 2)
+                lastSampler2 = repSamp
             }
 
-            let hasScroll = layer.effects.contains { $0.kind == .scroll && $0.visible.resolve(using: properties) }
-            let wantsNearest = (layer.kind == .text) || (texInfo?.flags.contains(.noInterpolation) == true)
+            // Use linear sampling for text so rotated clocks stay crisp (not nearest)
+            let wantsNearest = (layer.kind != .text) && (texInfo?.flags.contains(.noInterpolation) == true)
             let wantsClamp = hasScroll ? false : (texInfo?.flags.contains(.clampUVs) ?? true)
             let selectedSampler: MTLSamplerState?
             if wantsNearest {
@@ -759,8 +911,9 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
             } else {
                 selectedSampler = wantsClamp ? linearClampSampler : linearRepeatSampler
             }
-            if let sampler = selectedSampler {
+            if let sampler = selectedSampler, lastSampler0 !== sampler {
                 encoder.setFragmentSamplerState(sampler, index: 0)
+                lastSampler0 = sampler
             }
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             layerUniformSlot += 1
@@ -804,8 +957,13 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
         colorAdjust: SIMD4<Float>,
         uvScale: SIMD2<Float>,
         maskUVScale: SIMD2<Float>,
+        secondaryMaskUVScale: SIMD2<Float>,
+        primaryMaskPath: String?,
+        secondaryMaskPath: String?,
         spriteUVRect: SIMD4<Float>,
-        hasMask: Bool
+        hasMask: Bool,
+        hasSecondaryMask: Bool,
+        hasPhaseTex: Bool
     ) -> LayerUniforms {
         var u = LayerUniforms()
 
@@ -830,41 +988,60 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
         u.spriteUVRect = spriteUVRect
         u.maskUVScaleAndGodrays = SIMD4<Float>(maskUVScale.x, maskUVScale.y, 0.65, 0.45)
 
+        let normPrimary = primaryMaskPath.map { PKGArchive.normalizePath($0) }
+        let normSecondary = secondaryMaskPath.map { PKGArchive.normalizePath($0) }
+
         var pulseFactor: Float = 1.0
         var maskBits: UInt32 = 0
+        var secondaryBits: UInt32 = 0
         var foliageUsesMask: UInt32 = 0
+
+        func assignMaskBit(_ bit: UInt32, for effectMaskPath: String?) {
+            guard let mp = effectMaskPath else { return }
+            let norm = PKGArchive.normalizePath(mp)
+            if hasSecondaryMask && norm == normSecondary {
+                secondaryBits |= bit
+            } else if hasMask && norm == normPrimary {
+                maskBits |= bit
+            }
+        }
+
         for effect in layer.effects {
             guard effect.visible.resolve(using: properties) else { continue }
             let speed = effect.speed.resolve(using: properties)
             let strength = effect.strength.resolve(using: properties)
-            let effectHasMask = hasMask && (effect.maskTexturePath != nil)
 
             switch effect.kind {
             case .scroll:
-                if effectHasMask { maskBits |= (1 << 0) }
+                assignMaskBit(1 << 0, for: effect.maskTexturePath)
                 u.scrollAndShake.x += effect.speedX * speed * time
                 u.scrollAndShake.y += effect.speedY * speed * time
             case .shake:
-                if effectHasMask { maskBits |= (1 << 1) }
+                assignMaskBit(1 << 1, for: effect.maskTexturePath)
                 u.shakeAndPulse.x = strength
                 u.shakeAndPulse.y = max(0.0, speed)
                 u.shakeAndPulse.z = max(0.1, effect.frequency)
             case .waterwaves:
-                if effectHasMask { maskBits |= (1 << 2) }
+                assignMaskBit(1 << 2, for: effect.maskTexturePath)
                 u.waveParams.x = speed
                 u.waveParams.y = effect.scale
                 u.waveParams.z = strength
                 u.waveExtra.x = effect.direction
                 u.waveExtra.y = effect.exponent
+            case .waterflow:
+                u.waterflowParams.x = speed
+                u.waterflowParams.y = strength
+                u.waterflowParams.z = effect.phaseScale
+                u.waterflowParams.w = hasPhaseTex ? 1.0 : 0.0
             case .spin:
-                if effectHasMask { maskBits |= (1 << 3) }
+                assignMaskBit(1 << 3, for: effect.maskTexturePath)
                 u.uvScaleAndMask.z = speed
                 u.effectParams.x = effect.center.x
                 u.effectParams.y = effect.center.y
                 u.effectParams.z = effect.radius
                 u.waveExtra.z = effect.ratio
             case .twirl:
-                if effectHasMask { maskBits |= (1 << 4) }
+                assignMaskBit(1 << 4, for: effect.maskTexturePath)
                 u.uvScaleAndMask.w = effect.amount
                 u.effectParams.x = effect.center.x
                 u.effectParams.y = effect.center.y
@@ -872,29 +1049,33 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
                 u.effectParams.w = speed
                 u.waveExtra.w = effect.phase
             case .foliage:
-                if effectHasMask {
-                    maskBits |= (1 << 5)
+                if effect.maskTexturePath != nil && (hasMask || hasSecondaryMask) {
+                    assignMaskBit(1 << 5, for: effect.maskTexturePath)
                     foliageUsesMask = 1
                 }
                 u.waveParams.w = strength * 0.06
                 u.foliageAndTint.x = speed
-                u.foliageAndTint.y = effect.frequency
+                u.foliageAndTint.y = effect.scale > 0 ? effect.scale : effect.frequency
+                u.foliageExtra.x = effect.power
+                u.foliageExtra.y = effect.ratio
+                u.foliageExtra.z = effect.phase
+                u.foliageExtra.w = effect.scrollDirection
             case .pulse:
-                if effectHasMask { maskBits |= (1 << 6) }
+                assignMaskBit(1 << 6, for: effect.maskTexturePath)
                 let wave = 0.5 + 0.5 * sin(time * speed)
                 pulseFactor *= effect.minAlpha + (effect.maxAlpha - effect.minAlpha) * wave
                 if layer.blendMode == .normal || effect.maskTexturePath != nil {
                     u.shakeAndPulse.w = 1.0
                 }
             case .tint:
-                if effectHasMask { maskBits |= (1 << 7) }
+                assignMaskBit(1 << 7, for: effect.maskTexturePath)
                 let tc = effect.color.resolve(using: properties)
                 u.tintColor.x = tc.x
                 u.tintColor.y = tc.y
                 u.tintColor.z = tc.z
                 u.foliageAndTint.z = strength
             case .godrays:
-                if effectHasMask { maskBits |= (1 << 8) }
+                assignMaskBit(1 << 8, for: effect.maskTexturePath)
                 let rc = effect.color.resolve(using: properties)
                 u.tintColor.x = rc.x
                 u.tintColor.y = rc.y
@@ -909,7 +1090,8 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
             }
         }
         u.foliageAndTint.w = pulseFactor
-        u.effectMaskBits = SIMD4<UInt32>(maskBits, hasMask ? 1 : 0, foliageUsesMask, 0)
+        u.effectMaskBits = SIMD4<UInt32>(maskBits, hasMask ? 1 : 0, foliageUsesMask, hasSecondaryMask ? 1 : 0)
+        u.secondaryMaskParams = SIMD4<Float>(secondaryMaskUVScale.x, secondaryMaskUVScale.y, Float(secondaryBits), 0)
 
         // Add subtle camera shake if enabled
         if document.camera.shakeEnabled && document.camera.shakeAmplitude > 0 {
