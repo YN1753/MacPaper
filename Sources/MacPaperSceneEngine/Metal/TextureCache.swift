@@ -263,12 +263,16 @@ public final class TextureCache {
                             }
                         }
                         if let metalTex = uploadTEXImage(texImage) {
+                            let actualTexW = metalTex.width
+                            let actualTexH = metalTex.height
+                            let effectiveImgW = (texImage.imageWidth > 0 && texImage.imageWidth <= actualTexW) ? texImage.imageWidth : actualTexW
+                            let effectiveImgH = (texImage.imageHeight > 0 && texImage.imageHeight <= actualTexH) ? texImage.imageHeight : actualTexH
                             let info = CachedTextureInfo(
                                 texture: metalTex,
-                                textureWidth: texImage.textureWidth > 0 ? texImage.textureWidth : metalTex.width,
-                                textureHeight: texImage.textureHeight > 0 ? texImage.textureHeight : metalTex.height,
-                                imageWidth: texImage.imageWidth > 0 ? texImage.imageWidth : metalTex.width,
-                                imageHeight: texImage.imageHeight > 0 ? texImage.imageHeight : metalTex.height,
+                                textureWidth: actualTexW,
+                                textureHeight: actualTexH,
+                                imageWidth: effectiveImgW,
+                                imageHeight: effectiveImgH,
                                 flags: texImage.flags,
                                 spriteSheet: texImage.spriteSheet
                             )

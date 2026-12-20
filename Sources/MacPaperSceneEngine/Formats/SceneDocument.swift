@@ -131,6 +131,8 @@ public struct SceneEffect: Sendable {
     public let ratio: Float
     public let phase: Float
     public let maskTexturePath: String?
+    public let threshold: Float
+    public let rayLength: Float
 
     public init(
         kind: SceneEffectKind,
@@ -154,7 +156,9 @@ public struct SceneEffect: Sendable {
         feather: Float = 0.01,
         ratio: Float = 1.0,
         phase: Float = 0.0,
-        maskTexturePath: String? = nil
+        maskTexturePath: String? = nil,
+        threshold: Float = 0.65,
+        rayLength: Float = 0.45
     ) {
         self.kind = kind
         self.visible = visible
@@ -178,6 +182,8 @@ public struct SceneEffect: Sendable {
         self.ratio = ratio
         self.phase = phase
         self.maskTexturePath = maskTexturePath
+        self.threshold = threshold
+        self.rayLength = rayLength
     }
 }
 
@@ -602,7 +608,7 @@ public final class SceneDocument: @unchecked Sendable {
         let clearColor = parseVec3(general["clearcolor"], default: SIMD3<Float>(0.02, 0.03, 0.07))
         let ambientColor = parseVec3(general["ambientcolor"], default: SIMD3<Float>(1, 1, 1))
 
-        let parallaxEnabled = boolValue(general["cameraparallax"]) ?? true
+        let parallaxEnabled = boolValue(general["cameraparallax"]) ?? false
         let parallaxAmount = parseFloatBinding(general["cameraparallaxamount"], default: 0.5)
         let parallaxDelay = floatValue(general["cameraparallaxdelay"]) ?? 0.15
         let parallaxMouseInfluence = floatValue(general["cameraparallaxmouseinfluence"]) ?? 1.0
@@ -661,6 +667,8 @@ public final class SceneDocument: @unchecked Sendable {
         var particleDef: SceneParticleDefinition?
         var textDef: SceneTextDefinition?
         var soundTracks: [SceneSoundTrack] = []
+        let objSolid = boolValue(obj["solid"]) ?? false
+        var modelSolid = false
 
         if let rawSounds = obj["sound"] as? [Any] {
             let vol = floatValue(obj["volume"]) ?? 1.0
@@ -674,23 +682,34 @@ public final class SceneDocument: @unchecked Sendable {
             }
         }
 
+        let instanceOverride = obj["instanceoverride"] as? [String: Any]
         if let particleRef = stringValue(obj["particle"]) {
             kind = .particle
-            particleDef = resolveParticle(path: particleRef, origin: SIMD2<Float>(origin.x, origin.y), archive: archive, directoryURL: directoryURL)
+            particleDef = resolveParticle(
+                path: particleRef,
+                origin: SIMD2<Float>(origin.x, origin.y),
+                archive: archive,
+                directoryURL: directoryURL,
+                instanceOverride: instanceOverride
+            )
         } else if let particleInline = obj["particleSystem"] as? [String: Any] {
             kind = .particle
-            particleDef = parseParticleDict(particleInline, defaultOrigin: SIMD2<Float>(origin.x, origin.y))
+            particleDef = parseParticleDict(
+                particleInline,
+                defaultOrigin: SIMD2<Float>(origin.x, origin.y),
+                archive: archive,
+                directoryURL: directoryURL,
+                instanceOverride: instanceOverride
+            )
         } else if let textObj = obj["text"] as? [String: Any] {
             kind = .text
             textDef = parseTextDict(textObj, layerObj: obj)
         } else if let textString = obj["text"] as? String {
             kind = .text
             textDef = SceneTextDefinition(text: PropertyBinding(defaultValue: textString))
-        } else if let solidFlag = boolValue(obj["solid"]), solidFlag {
-            kind = .solid
         } else if let mPath = modelPath, mPath.lowercased().hasSuffix(".json") {
             kind = .model
-            // Resolve models/*.json -> materials/*.json -> texture
+            // Resolve models/*.json -> materials/*.json -> texture before checking solid
             if let modelData = readAssetData(path: mPath, archive: archive, directoryURL: directoryURL),
                let modelJSON = parseJSONObject(modelData) {
                 if obj["size"] == nil {
@@ -704,9 +723,7 @@ public final class SceneDocument: @unchecked Sendable {
                 if let resolvedTex = stringValue(modelJSON["texture"]) {
                     texturePath = resolvedTex
                 }
-                if boolValue(modelJSON["solid"]) == true {
-                    kind = .solid
-                }
+                modelSolid = boolValue(modelJSON["solid"]) ?? false
             }
         }
 
@@ -725,6 +742,11 @@ public final class SceneDocument: @unchecked Sendable {
             if texturePath == nil {
                 texturePath = stringValue(matJSON["texture"])
             }
+        }
+
+        // Only treat as a solid color quad when no image/texture was resolved
+        if kind != .particle && kind != .text && texturePath == nil && (objSolid || modelSolid) {
+            kind = .solid
         }
 
         var effects: [SceneEffect] = []
@@ -766,7 +788,7 @@ public final class SceneDocument: @unchecked Sendable {
     }
 
     private static func parseEffect(_ dict: [String: Any]) -> SceneEffect? {
-        let rawType = (firstNonEmptyString(dict["type"], dict["file"], dict["name"]) ?? "").lowercased()
+        let rawType = (firstNonEmptyString(dict["file"], dict["type"], dict["name"]) ?? "").lowercased()
         let kind: SceneEffectKind
         if rawType.contains("scroll") {
             kind = .scroll
@@ -780,7 +802,7 @@ public final class SceneDocument: @unchecked Sendable {
             kind = .tint
         } else if rawType.contains("foliage") || rawType.contains("sway") {
             kind = .foliage
-        } else if rawType.contains("godray") || rawType.contains("rays") {
+        } else if rawType.contains("godray") || rawType.contains("lightshaft") || rawType.contains("sunshaft") || rawType.contains("effects/rays") {
             kind = .godrays
         } else if rawType.contains("spin") {
             kind = .spin
@@ -790,17 +812,33 @@ public final class SceneDocument: @unchecked Sendable {
             return nil
         }
 
-        // Pull nested "passes[0].constantshadervalues" and mask texture "passes[0].textures[1]"
+        // Merge constantshadervalues and locate mask textures across ALL passes
         var params = dict
         var maskTexturePath: String?
-        if let passes = dict["passes"] as? [[String: Any]], let firstPass = passes.first {
-            if let constants = firstPass["constantshadervalues"] as? [String: Any] {
-                for (k, v) in constants where params[k] == nil {
-                    params[k] = v
+        if let passes = dict["passes"] as? [[String: Any]] {
+            for pass in passes {
+                if let constants = pass["constantshadervalues"] as? [String: Any] {
+                    for (k, v) in constants where params[k] == nil {
+                        params[k] = v
+                    }
                 }
-            }
-            if let textures = firstPass["textures"] as? [Any], textures.count >= 2 {
-                maskTexturePath = firstNonEmptyString(textures[1])
+                if maskTexturePath == nil, let textures = pass["textures"] as? [Any], textures.count >= 2 {
+                    var fallbackMask: String?
+                    for idx in 1..<textures.count {
+                        if let candidate = firstNonEmptyString(textures[idx]) {
+                            if candidate.lowercased().contains("masks/") {
+                                maskTexturePath = candidate
+                                break
+                            }
+                            if fallbackMask == nil {
+                                fallbackMask = candidate
+                            }
+                        }
+                    }
+                    if maskTexturePath == nil {
+                        maskTexturePath = fallbackMask
+                    }
+                }
             }
         }
         if maskTexturePath == nil {
@@ -808,20 +846,29 @@ public final class SceneDocument: @unchecked Sendable {
         }
 
         let visible = parseBoolBinding(params["visible"], default: true)
-        let speed = parseFloatBinding(params["speed"] ?? params["g_speed"], default: 1.0)
+        let defaultSpeed: Float = (kind == .godrays || kind == .spin || kind == .twirl) ? 0.0 : 1.0
+        let speed = parseFloatBinding(params["speed"] ?? params["g_speed"], default: defaultSpeed)
         let speedX = floatValue(params["speedx"] ?? params["g_speedx"] ?? params["scrollx"]) ?? 0
         let speedY = floatValue(params["speedy"] ?? params["g_speedy"] ?? params["scrolly"]) ?? 0
+        let defaultStrength: Float
+        switch kind {
+        case .tint: defaultStrength = 0.5
+        case .waterwaves: defaultStrength = 0.12
+        case .godrays: defaultStrength = 0.35
+        default: defaultStrength = 1.0
+        }
         let strength = parseFloatBinding(
-            params["strength"] ?? params["intensity"] ?? params["amplitude"] ?? params["g_strength"],
-            default: kind == .tint ? 0.5 : (kind == .waterwaves ? 0.12 : 1.0)
+            params["strength"] ?? params["intensity"] ?? params["g_intensity"] ?? params["u_intensity"] ?? params["amplitude"] ?? params["g_strength"],
+            default: defaultStrength
         )
         let scale = floatValue(params["scale"] ?? params["g_scale"]) ?? 1.0
         let frequency = floatValue(params["frequency"] ?? params["roughness"] ?? params["g_frequency"]) ?? 1.0
         let minAlpha = floatValue(params["minalpha"] ?? params["min"]) ?? 0.45
         let maxAlpha = floatValue(params["maxalpha"] ?? params["max"]) ?? 1.0
         let color = parseColorBinding(params["color"] ?? params["g_color"], default: SIMD3<Float>(1, 1, 1))
-        let origin = parseVec2(params["origin"] ?? params["center"], default: SIMD2<Float>(0.5, 0.85))
-        let center = parseVec2(params["center"], default: SIMD2<Float>(0.5, 0.5))
+        let defaultOrigin = (kind == .godrays) ? SIMD2<Float>(0.5, 0.5) : SIMD2<Float>(0.5, 0.85)
+        let origin = parseVec2(params["center"] ?? params["g_center"] ?? params["origin"], default: defaultOrigin)
+        let center = parseVec2(params["center"] ?? params["g_center"], default: SIMD2<Float>(0.5, 0.5))
         let direction = floatValue(params["direction"]) ?? 0.0
         let exponent = floatValue(params["exponent"]) ?? 1.0
         let amount = floatValue(params["amount"]) ?? 0.0
@@ -830,6 +877,8 @@ public final class SceneDocument: @unchecked Sendable {
         let feather = floatValue(params["feather"]) ?? 0.01
         let ratio = floatValue(params["ratio"]) ?? 1.0
         let phase = floatValue(params["phase"]) ?? 0.0
+        let threshold = floatValue(params["threshold"] ?? params["g_threshold"]) ?? 0.65
+        let rayLength = floatValue(params["length"] ?? params["g_length"]) ?? 0.45
 
         return SceneEffect(
             kind: kind,
@@ -853,7 +902,9 @@ public final class SceneDocument: @unchecked Sendable {
             feather: feather,
             ratio: ratio,
             phase: phase,
-            maskTexturePath: maskTexturePath
+            maskTexturePath: maskTexturePath,
+            threshold: threshold,
+            rayLength: rayLength
         )
     }
 
@@ -861,35 +912,179 @@ public final class SceneDocument: @unchecked Sendable {
         path: String,
         origin: SIMD2<Float>,
         archive: PKGArchive?,
-        directoryURL: URL?
+        directoryURL: URL?,
+        instanceOverride: [String: Any]? = nil
     ) -> SceneParticleDefinition {
         if let data = readAssetData(path: path, archive: archive, directoryURL: directoryURL),
            let dict = parseJSONObject(data) {
-            return parseParticleDict(dict, defaultOrigin: origin)
+            return parseParticleDict(
+                dict,
+                defaultOrigin: origin,
+                archive: archive,
+                directoryURL: directoryURL,
+                instanceOverride: instanceOverride
+            )
         }
         return SceneParticleDefinition(origin: origin)
     }
 
-    private static func parseParticleDict(_ dict: [String: Any], defaultOrigin: SIMD2<Float>) -> SceneParticleDefinition {
-        let maxCount = Int(floatValue(dict["maxcount"] ?? dict["maxCount"]) ?? 120)
-        let rate = parseFloatBinding(dict["rate"], default: 20)
-        let lifetime = floatValue(dict["lifetime"]) ?? 6.0
-        let lifetimeVariance = floatValue(dict["lifetimeVariance"] ?? dict["lifetimevariance"]) ?? 2.0
-        let speed = parseFloatBinding(dict["speed"], default: 1.0)
-        let size = floatValue(dict["size"]) ?? 18.0
-        let sizeVariance = floatValue(dict["sizeVariance"] ?? dict["sizevariance"]) ?? 0.5
-        let startAlpha = floatValue(dict["startAlpha"] ?? dict["startalpha"]) ?? 0.0
-        let endAlpha = floatValue(dict["endAlpha"] ?? dict["endalpha"]) ?? 0.85
-        let color = parseColorBinding(dict["color"], default: SIMD3<Float>(0.55, 0.85, 1.0))
-        let secondaryColor = parseVec3(dict["secondaryColor"] ?? dict["color2"], default: SIMD3<Float>(0.75, 0.55, 1.0))
-        let origin = parseVec2(dict["origin"], default: defaultOrigin)
-        let spread = parseVec2(dict["spread"], default: SIMD2<Float>(1920, 1080))
-        let velocity = parseVec2(dict["velocity"], default: SIMD2<Float>(0, 20))
-        let gravity = parseVec2(dict["gravity"], default: .zero)
-        let turbulence = floatValue(dict["turbulence"]) ?? 14.0
-        let drag = floatValue(dict["drag"]) ?? 0.02
-        let texturePath = stringValue(dict["texture"])
-        let additive = boolValue(dict["additive"]) ?? true
+    private static func parseParticleDict(
+        _ dict: [String: Any],
+        defaultOrigin: SIMD2<Float>,
+        archive: PKGArchive? = nil,
+        directoryURL: URL? = nil,
+        instanceOverride: [String: Any]? = nil
+    ) -> SceneParticleDefinition {
+        var maxCount = Int(floatValue(dict["maxcount"] ?? dict["maxCount"]) ?? 120)
+        var rate = parseFloatBinding(dict["rate"], default: 20)
+        var lifetime = floatValue(dict["lifetime"]) ?? 6.0
+        var lifetimeVariance = floatValue(dict["lifetimeVariance"] ?? dict["lifetimevariance"]) ?? 2.0
+        var speed = parseFloatBinding(dict["speed"], default: 1.0)
+        var size = floatValue(dict["size"]) ?? 18.0
+        var sizeVariance = floatValue(dict["sizeVariance"] ?? dict["sizevariance"]) ?? 0.5
+        var startAlpha = floatValue(dict["startAlpha"] ?? dict["startalpha"]) ?? 0.0
+        var endAlpha = floatValue(dict["endAlpha"] ?? dict["endalpha"]) ?? 0.85
+        var color = parseColorBinding(dict["color"], default: SIMD3<Float>(0.55, 0.85, 1.0))
+        var secondaryColor = parseVec3(dict["secondaryColor"] ?? dict["color2"], default: SIMD3<Float>(0.75, 0.55, 1.0))
+        var origin = parseVec2(dict["origin"], default: defaultOrigin)
+        var spread = parseVec2(dict["spread"], default: SIMD2<Float>(1920, 1080))
+        var velocity = parseVec2(dict["velocity"], default: SIMD2<Float>(0, 20))
+        var gravity = parseVec2(dict["gravity"], default: .zero)
+        var turbulence = floatValue(dict["turbulence"]) ?? 14.0
+        var drag = floatValue(dict["drag"]) ?? 0.02
+        var texturePath = stringValue(dict["texture"])
+        var additive = boolValue(dict["additive"]) ?? true
+
+        // Resolve real Wallpaper Engine particles/*.json material reference
+        if let matPath = firstNonEmptyString(dict["material"]),
+           let matData = readAssetData(path: matPath, archive: archive, directoryURL: directoryURL),
+           let matJSON = parseJSONObject(matData) {
+            if let passes = matJSON["passes"] as? [[String: Any]], let firstPass = passes.first {
+                if texturePath == nil, let textures = firstPass["textures"] as? [Any],
+                   let firstTex = firstNonEmptyString(textures.first) {
+                    texturePath = firstTex
+                }
+                if dict["additive"] == nil, let blending = stringValue(firstPass["blending"])?.lowercased() {
+                    additive = (blending == "additive" || blending == "add")
+                }
+            }
+            if texturePath == nil {
+                texturePath = firstNonEmptyString(matJSON["texture"])
+            }
+        }
+
+        // Real WE `emitter` array
+        if let emitters = dict["emitter"] as? [[String: Any]], let emitter = emitters.first {
+            if dict["rate"] == nil, emitter["rate"] != nil {
+                rate = parseFloatBinding(emitter["rate"], default: 20)
+            }
+            if dict["spread"] == nil, let distMax = emitter["distancemax"] {
+                let comps = parseFloatComponents(distMax)
+                if comps.count == 1 {
+                    let d = max(0, comps[0])
+                    spread = SIMD2<Float>(d * 2.0, d * 2.0)
+                } else if comps.count >= 2 {
+                    let dVec = SIMD2<Float>(max(0, comps[0]), max(0, comps[1]))
+                    if dVec.x > 0 || dVec.y > 0 {
+                        spread = dVec * 2.0
+                    }
+                }
+            }
+            if dict["origin"] == nil, let emOrigin = emitter["origin"] {
+                origin = parseVec2(emOrigin, default: origin)
+            }
+        }
+
+        // Real WE `initializer` array
+        if let initializers = dict["initializer"] as? [[String: Any]] {
+            for initDict in initializers {
+                let name = (stringValue(initDict["name"]) ?? "").lowercased()
+                switch name {
+                case "lifetimerandom":
+                    if let lo = floatValue(initDict["min"]), let hi = floatValue(initDict["max"]) {
+                        lifetime = (lo + hi) * 0.5
+                        lifetimeVariance = max(0, (hi - lo) * 0.5)
+                    }
+                case "sizerandom":
+                    if let lo = floatValue(initDict["min"]), let hi = floatValue(initDict["max"]) {
+                        let mid = max(1, (lo + hi) * 0.5)
+                        size = mid
+                        sizeVariance = max(0, min((hi - lo) * 0.5 / mid, 0.95))
+                    }
+                case "colorrandom":
+                    if let rawMin = initDict["min"] {
+                        let c1 = normalizeColorVec3(parseVec3(rawMin, default: color.defaultValue))
+                        color = PropertyBinding(userKey: color.userKey, defaultValue: c1)
+                    }
+                    if let rawMax = initDict["max"] {
+                        secondaryColor = normalizeColorVec3(parseVec3(rawMax, default: secondaryColor))
+                    }
+                case "alpharandom":
+                    if let lo = floatValue(initDict["min"]), let hi = floatValue(initDict["max"]) {
+                        startAlpha = min(max(lo, 0), 1)
+                        endAlpha = min(max(hi, 0), 1)
+                    }
+                case "velocityrandom":
+                    if let rawMin = initDict["min"], let rawMax = initDict["max"] {
+                        let vMin = parseVec2(rawMin, default: velocity)
+                        let vMax = parseVec2(rawMax, default: velocity)
+                        velocity = (vMin + vMax) * 0.5
+                    }
+                default:
+                    break
+                }
+            }
+        }
+
+        // Real WE `operator` array
+        if let operators = dict["operator"] as? [[String: Any]] {
+            for opDict in operators {
+                let name = (stringValue(opDict["name"]) ?? "").lowercased()
+                switch name {
+                case "movement":
+                    if let d = floatValue(opDict["drag"]) {
+                        drag = d
+                    }
+                    if let rawGrav = opDict["gravity"] {
+                        gravity = parseVec2(rawGrav, default: gravity)
+                    }
+                case "turbulence":
+                    if let s = floatValue(opDict["scale"] ?? opDict["speed"]) {
+                        turbulence = s
+                    }
+                default:
+                    break
+                }
+            }
+        }
+
+        // Per-instance overrides from scene object `instanceoverride`
+        if let ov = instanceOverride {
+            if let rateMul = floatValue(ov["rate"]) {
+                rate = PropertyBinding(userKey: rate.userKey, defaultValue: max(0, rate.defaultValue * rateMul))
+            }
+            if let sizeMul = floatValue(ov["size"]) {
+                size = max(1, size * sizeMul)
+            }
+            if let speedMul = floatValue(ov["speed"]) {
+                speed = PropertyBinding(userKey: speed.userKey, defaultValue: max(0.01, speed.defaultValue * speedMul))
+            }
+            if let lifeMul = floatValue(ov["lifetime"]) {
+                lifetime = max(0.2, lifetime * lifeMul)
+                lifetimeVariance = max(0, lifetimeVariance * lifeMul)
+            }
+            if let countMul = floatValue(ov["count"]) {
+                maxCount = Int((Float(maxCount) * max(0, countMul)).rounded())
+            }
+            if let alphaMul = floatValue(ov["alpha"]) {
+                endAlpha = min(max(endAlpha * alphaMul, 0), 1)
+            }
+            if let rawColorN = ov["colorn"] {
+                let c = normalizeColorVec3(parseVec3(rawColorN, default: color.defaultValue))
+                color = PropertyBinding(userKey: color.userKey, defaultValue: c)
+                secondaryColor = c
+            }
+        }
 
         return SceneParticleDefinition(
             maxCount: max(1, min(maxCount, 4096)),
@@ -912,6 +1107,13 @@ public final class SceneDocument: @unchecked Sendable {
             texturePath: texturePath,
             additive: additive
         )
+    }
+
+    private static func normalizeColorVec3(_ v: SIMD3<Float>) -> SIMD3<Float> {
+        if v.x > 1.0 || v.y > 1.0 || v.z > 1.0 {
+            return SIMD3<Float>(min(max(v.x / 255.0, 0), 1), min(max(v.y / 255.0, 0), 1), min(max(v.z / 255.0, 0), 1))
+        }
+        return SIMD3<Float>(min(max(v.x, 0), 1), min(max(v.y, 0), 1), min(max(v.z, 0), 1))
     }
 
     private static func parseTextDict(_ dict: [String: Any], layerObj: [String: Any] = [:]) -> SceneTextDefinition {

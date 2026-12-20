@@ -140,32 +140,65 @@ struct SteamSubscriptionsView: View {
     }
 
     private var headerToolbar: some View {
-        HStack(spacing: 12) {
-            Picker("清单", selection: $uiState.feedTab) {
-                ForEach(SteamFeedTab.allCases) { tab in
-                    Text(tab == .subscriptions
-                        ? "我的订阅 (\(steamSession.subscriptions.count))"
-                        : "我的收藏 (\(steamSession.favorites.count))"
-                    )
-                    .tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(maxWidth: 260)
+        let feedOptions: [ThemedDropdownOption<SteamFeedTab>] = [
+            ThemedDropdownOption(
+                value: .subscriptions,
+                title: "我的订阅 (\(steamSession.subscriptions.count))",
+                symbol: "icloud.and.arrow.down"
+            ),
+            ThemedDropdownOption(
+                value: .favorites,
+                title: "我的收藏 (\(steamSession.favorites.count))",
+                symbol: "heart"
+            )
+        ]
 
-            Spacer()
+        return HStack(spacing: 12) {
+            ThemedSegmentedControl(
+                selection: $uiState.feedTab,
+                options: feedOptions
+            )
+            .frame(maxWidth: 280)
+
+            Spacer(minLength: 10)
 
             HStack(spacing: 6) {
-                TextField("输入创意工坊 ID 或链接下载…", text: $uiState.workshopInput)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 240)
-                    .onSubmit { triggerQuickDownload() }
+                HStack(spacing: 6) {
+                    Image(systemName: "link")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    TextField("输入创意工坊 ID 或链接下载…", text: $uiState.workshopInput)
+                        .textFieldStyle(.plain)
+                        .font(.callout)
+                        .onSubmit { triggerQuickDownload() }
+                    if !uiState.workshopInput.isEmpty {
+                        Button {
+                            uiState.workshopInput = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .frame(width: 248, height: 30)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 1)
+                        .allowsHitTesting(false)
+                )
 
                 Button("下载") {
                     triggerQuickDownload()
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
                 .disabled(uiState.workshopInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
 

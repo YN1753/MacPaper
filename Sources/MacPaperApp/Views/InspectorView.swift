@@ -107,16 +107,17 @@ struct InspectorView: View {
                 .foregroundStyle(.secondary)
 
             if viewModel.connectedDisplays.count > 1 {
-                Picker("目标显示器", selection: Binding(
-                    get: { viewModel.targetDisplayID() ?? 0 },
-                    set: { viewModel.selectedDisplayID = $0 }
-                )) {
-                    ForEach(viewModel.connectedDisplays) { display in
-                        Text(display.displayLabel)
-                            .tag(display.id)
-                    }
+                let displayOptions = viewModel.connectedDisplays.map {
+                    ThemedDropdownOption(value: $0.id, title: $0.displayLabel, symbol: "display")
                 }
-                .labelsHidden()
+                ThemedDropdown(
+                    selection: Binding(
+                        get: { viewModel.targetDisplayID() ?? 0 },
+                        set: { viewModel.selectedDisplayID = $0 }
+                    ),
+                    options: displayOptions,
+                    popoverMinWidth: 230
+                )
             } else if let primary = viewModel.connectedDisplays.first {
                 HStack {
                     Image(systemName: "display")
@@ -200,19 +201,21 @@ struct InspectorView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
 
-            Picker("填充模式", selection: Binding(
-                get: { assignment.fillMode },
-                set: { mode in
-                    var updated = assignment
-                    updated.fillMode = mode
-                    viewModel.updateAssignment(updated)
-                }
-            )) {
-                ForEach(FillMode.allCases) { mode in
-                    Text(localizedFillMode(mode)).tag(mode)
-                }
+            let fillOptions = FillMode.allCases.map {
+                ThemedDropdownOption(value: $0, title: localizedFillMode($0))
             }
-            .pickerStyle(.segmented)
+            ThemedSegmentedControl(
+                selection: Binding(
+                    get: { assignment.fillMode },
+                    set: { mode in
+                        var updated = assignment
+                        updated.fillMode = mode
+                        viewModel.updateAssignment(updated)
+                    }
+                ),
+                options: fillOptions,
+                compact: true
+            )
 
             sliderRow(
                 label: "音量",
@@ -246,20 +249,23 @@ struct InspectorView: View {
                 Text("帧率上限")
                     .font(.callout)
                 Spacer()
-                Picker("帧率上限", selection: Binding(
-                    get: { assignment.fpsLimit },
-                    set: { fps in
-                        var updated = assignment
-                        updated.fpsLimit = fps
-                        viewModel.updateAssignment(updated)
-                    }
-                )) {
-                    ForEach(PerformanceSettings.availableFPSOptions, id: \.self) { fps in
-                        Text("\(fps) FPS").tag(fps)
-                    }
+                let fpsOptions = PerformanceSettings.availableFPSOptions.map {
+                    ThemedDropdownOption(value: $0, title: "\($0) FPS", symbol: "speedometer")
                 }
-                .labelsHidden()
-                .frame(width: 104)
+                ThemedDropdown(
+                    selection: Binding(
+                        get: { assignment.fpsLimit },
+                        set: { fps in
+                            var updated = assignment
+                            updated.fpsLimit = fps
+                            viewModel.updateAssignment(updated)
+                        }
+                    ),
+                    options: fpsOptions,
+                    popoverMinWidth: 132,
+                    compact: true
+                )
+                .frame(width: 112)
             }
         }
     }
@@ -417,15 +423,18 @@ struct InspectorView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(def.text)
                     .font(.callout)
-                Picker(def.text, selection: Binding(
-                    get: { currentValue.stringValue },
-                    set: { viewModel.updateProperty(key: def.key, value: .string($0), for: item) }
-                )) {
-                    ForEach(def.options) { opt in
-                        Text(opt.label).tag(opt.value)
-                    }
+                let comboOptions = def.options.map {
+                    ThemedDropdownOption(value: $0.value, title: $0.label)
                 }
-                .labelsHidden()
+                ThemedDropdown(
+                    selection: Binding(
+                        get: { currentValue.stringValue },
+                        set: { viewModel.updateProperty(key: def.key, value: .string($0), for: item) }
+                    ),
+                    options: comboOptions,
+                    popoverMinWidth: 180,
+                    compact: true
+                )
             }
 
         case .text, .file, .scenetexture, .unknown:

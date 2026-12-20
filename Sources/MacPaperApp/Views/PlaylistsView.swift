@@ -12,6 +12,18 @@ struct PlaylistsView: View {
     @ObservedObject var libraryStore: WallpaperLibraryStore
     @StateObject private var uiState = PlaylistsViewState()
 
+    private let switchModeOptions: [ThemedDropdownOption<PlaylistSwitchMode>] = [
+        ThemedDropdownOption(value: .timer, title: "定时", symbol: "timer"),
+        ThemedDropdownOption(value: .onWake, title: "唤醒时", symbol: "sunrise"),
+        ThemedDropdownOption(value: .videoEnd, title: "视频结束", symbol: "film"),
+        ThemedDropdownOption(value: .manual, title: "仅手动", symbol: "hand.tap")
+    ]
+
+    private let orderOptions: [ThemedDropdownOption<PlaylistOrder>] = [
+        ThemedDropdownOption(value: .sequential, title: "顺序", symbol: "list.number"),
+        ThemedDropdownOption(value: .random, title: "随机", symbol: "shuffle")
+    ]
+
     var body: some View {
         HSplitView {
             playlistListColumn
@@ -110,7 +122,7 @@ struct PlaylistsView: View {
         if let playlistID = uiState.selectedPlaylistID,
            let playlist = libraryStore.playlists.first(where: { $0.id == playlistID }) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: 18) {
                     HStack(spacing: 12) {
                         TextField("播放列表名称", text: binding(for: playlist, keyPath: \.name))
                             .font(.title2.weight(.semibold))
@@ -139,38 +151,36 @@ struct PlaylistsView: View {
                         .help("删除播放列表")
                     }
 
-                    GroupBox("轮换计划与行为") {
-                        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
-                            GridRow {
-                                Text("目标显示器")
-                                    .foregroundStyle(.secondary)
-                                Picker("目标显示器", selection: binding(for: playlist, keyPath: \.screenID)) {
-                                    Text("全部显示器").tag("all")
-                                    ForEach(viewModel.connectedDisplays) { display in
-                                        Text(display.displayLabel).tag(display.screenID)
-                                    }
-                                }
-                                .labelsHidden()
-                                .frame(maxWidth: 280)
+                    AppSectionCard(
+                        title: "轮换计划与行为",
+                        subtitle: "配置目标显示器、触发条件与过渡效果",
+                        icon: "repeat",
+                        tint: .blue
+                    ) {
+                        VStack(alignment: .leading, spacing: 14) {
+                            settingRow(label: "目标显示器") {
+                                ThemedDropdown(
+                                    selection: binding(for: playlist, keyPath: \.screenID),
+                                    options: displayOptions,
+                                    popoverMinWidth: 240
+                                )
+                                .frame(maxWidth: 320)
                             }
 
-                            GridRow {
-                                Text("切换触发")
-                                    .foregroundStyle(.secondary)
-                                Picker("切换触发", selection: binding(for: playlist, keyPath: \.switchMode)) {
-                                    ForEach(PlaylistSwitchMode.allCases) { mode in
-                                        Text(localizedSwitchMode(mode)).tag(mode)
-                                    }
-                                }
-                                .labelsHidden()
-                                .pickerStyle(.segmented)
+                            Divider().opacity(0.5)
+
+                            settingRow(label: "切换触发") {
+                                ThemedSegmentedControl(
+                                    selection: binding(for: playlist, keyPath: \.switchMode),
+                                    options: switchModeOptions
+                                )
+                                .frame(maxWidth: 380)
                             }
 
                             if playlist.switchMode == .timer {
-                                GridRow {
-                                    Text("切换间隔")
-                                        .foregroundStyle(.secondary)
-                                    HStack {
+                                Divider().opacity(0.5)
+                                settingRow(label: "切换间隔") {
+                                    HStack(spacing: 10) {
                                         Slider(
                                             value: binding(for: playlist, keyPath: \.intervalMinutes),
                                             in: 0.5...180,
@@ -178,58 +188,87 @@ struct PlaylistsView: View {
                                         )
                                         Text(formatInterval(playlist.intervalMinutes))
                                             .font(.callout.monospacedDigit())
+                                            .foregroundStyle(.secondary)
                                             .frame(width: 72, alignment: .trailing)
                                     }
+                                    .frame(maxWidth: 380)
                                 }
                             }
 
-                            GridRow {
-                                Text("播放顺序")
-                                    .foregroundStyle(.secondary)
-                                Picker("播放顺序", selection: binding(for: playlist, keyPath: \.order)) {
-                                    ForEach(PlaylistOrder.allCases) { order in
-                                        Text(order == .sequential ? "顺序" : "随机").tag(order)
+                            Divider().opacity(0.5)
+
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: 16)], spacing: 12) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("播放顺序")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                    ThemedSegmentedControl(
+                                        selection: binding(for: playlist, keyPath: \.order),
+                                        options: orderOptions
+                                    )
+                                }
+
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Text("淡入淡出")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                        Text(String(format: "%.1f 秒", playlist.crossfadeSeconds))
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(Color.accentColor)
                                     }
-                                }
-                                .labelsHidden()
-                                .pickerStyle(.segmented)
-                            }
-
-                            GridRow {
-                                Text("淡入淡出")
-                                    .foregroundStyle(.secondary)
-                                HStack {
                                     Slider(
                                         value: binding(for: playlist, keyPath: \.crossfadeSeconds),
                                         in: 0...3,
                                         step: 0.1
                                     )
-                                    Text(String(format: "%.1f 秒", playlist.crossfadeSeconds))
-                                        .font(.callout.monospacedDigit())
-                                        .frame(width: 72, alignment: .trailing)
                                 }
                             }
                         }
-                        .padding(8)
                     }
 
-                    GroupBox("列表中的壁纸（\(playlist.wallpaperIDs.count)）") {
+                    AppSectionCard(
+                        title: "列表中的壁纸",
+                        subtitle: "当前共 \(playlist.wallpaperIDs.count) 张壁纸参与轮换",
+                        icon: "photo.stack",
+                        tint: .purple
+                    ) {
+                        let available = libraryStore.wallpapers.filter { !playlist.wallpaperIDs.contains($0.id) }
+                        if !available.isEmpty {
+                            Menu {
+                                ForEach(available) { item in
+                                    Button(item.title) {
+                                        var updated = playlist
+                                        updated.wallpaperIDs.append(item.id)
+                                        libraryStore.updatePlaylist(updated)
+                                    }
+                                }
+                            } label: {
+                                Label("添加壁纸", systemImage: "plus.circle.fill")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .menuStyle(.borderedButton)
+                            .controlSize(.small)
+                        }
+                    } content: {
                         VStack(alignment: .leading, spacing: 10) {
                             if playlist.wallpaperIDs.isEmpty {
-                                Text("从下方添加壁纸以开始自动轮换。")
+                                Text("从右上角添加壁纸以开始自动轮换。")
                                     .font(.callout)
                                     .foregroundStyle(.secondary)
                                     .padding(.vertical, 8)
                             } else {
-                                ForEach(playlist.wallpaperIDs, id: \.self) { wid in
+                                ForEach(Array(playlist.wallpaperIDs.enumerated()), id: \.element) { idx, wid in
                                     if let item = libraryStore.wallpaper(withID: wid) {
-                                        HStack(spacing: 10) {
+                                        HStack(spacing: 12) {
                                             AsyncThumbnailImage(url: item.previewURL, fallbackType: item.type, maxPixelSize: 200)
-                                                .frame(width: 64, height: 36)
-                                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                            VStack(alignment: .leading, spacing: 1) {
+                                                .frame(width: 68, height: 38)
+                                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                            VStack(alignment: .leading, spacing: 2) {
                                                 Text(item.title)
                                                     .font(.callout.weight(.medium))
+                                                    .lineLimit(1)
                                                 Text(item.type.displayName)
                                                     .font(.caption2)
                                                     .foregroundStyle(.secondary)
@@ -246,31 +285,18 @@ struct PlaylistsView: View {
                                             .buttonStyle(.borderless)
                                             .help("从播放列表移除")
                                         }
-                                        Divider()
-                                    }
-                                }
-                            }
-
-                            let available = libraryStore.wallpapers.filter { !playlist.wallpaperIDs.contains($0.id) }
-                            if !available.isEmpty {
-                                Menu {
-                                    ForEach(available) { item in
-                                        Button(item.title) {
-                                            var updated = playlist
-                                            updated.wallpaperIDs.append(item.id)
-                                            libraryStore.updatePlaylist(updated)
+                                        if idx < playlist.wallpaperIDs.count - 1 {
+                                            Divider().opacity(0.6)
                                         }
                                     }
-                                } label: {
-                                    Label("添加壁纸…", systemImage: "plus.circle")
                                 }
-                                .menuStyle(.borderedButton)
                             }
                         }
-                        .padding(8)
                     }
                 }
                 .padding(24)
+                .frame(maxWidth: 920)
+                .frame(maxWidth: .infinity)
             }
         } else {
             VStack(spacing: 10) {
@@ -285,6 +311,33 @@ struct PlaylistsView: View {
                     .foregroundStyle(.tertiary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var displayOptions: [ThemedDropdownOption<String>] {
+        var opts: [ThemedDropdownOption<String>] = [
+            ThemedDropdownOption(value: "all", title: "全部显示器", symbol: "display.2", tint: .accentColor)
+        ]
+        for display in viewModel.connectedDisplays {
+            opts.append(
+                ThemedDropdownOption(
+                    value: display.screenID,
+                    title: display.displayLabel,
+                    symbol: "display"
+                )
+            )
+        }
+        return opts
+    }
+
+    private func settingRow<Control: View>(label: String, @ViewBuilder control: () -> Control) -> some View {
+        HStack(spacing: 16) {
+            Text(label)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 90, alignment: .leading)
+            control()
+            Spacer(minLength: 0)
         }
     }
 

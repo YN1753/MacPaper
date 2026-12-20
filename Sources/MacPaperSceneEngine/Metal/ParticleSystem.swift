@@ -54,7 +54,9 @@ public final class ParticleSystem {
         parallaxOffset: SIMD2<Float>,
         densityScale: Float,
         speedScale: Float,
-        baseColor: SIMD3<Float>
+        baseColor: SIMD3<Float>,
+        maxSizeOverride: Float? = nil,
+        alphaScale: Float = 1.0
     ) {
         guard let buffer = instanceBuffer else {
             activeCount = 0
@@ -112,15 +114,16 @@ public final class ParticleSystem {
             let fadeIn = smoothstep01(t / 0.22)
             let fadeOut = 1.0 - smoothstep01((t - 0.68) / 0.32)
             let envelope = fadeIn * fadeOut
-            let alpha = definition.startAlpha + (definition.endAlpha - definition.startAlpha) * envelope
+            let alpha = (definition.startAlpha + (definition.endAlpha - definition.startAlpha) * envelope) * alphaScale
 
             let mixFactor = pool[i].colorMix
             let color = baseColor * (1.0 - mixFactor) + definition.secondaryColor * mixFactor
 
+            let effectiveSize = maxSizeOverride.map { min(pool[i].size, $0) } ?? pool[i].size
             let ndcX = (pool[i].position.x + parallaxOffset.x) * invHalfW - 1.0
             let ndcY = (pool[i].position.y + parallaxOffset.y) * invHalfH - 1.0
-            let halfSizeNDCX = pool[i].size * 0.5 * invHalfW
-            let halfSizeNDCY = pool[i].size * 0.5 * invHalfH
+            let halfSizeNDCX = effectiveSize * 0.5 * invHalfW
+            let halfSizeNDCY = effectiveSize * 0.5 * invHalfH
 
             pointer[written] = ParticleInstanceUniform(
                 positionAndSize: SIMD4<Float>(ndcX, ndcY, halfSizeNDCX, halfSizeNDCY),

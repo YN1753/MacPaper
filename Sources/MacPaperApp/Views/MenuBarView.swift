@@ -7,6 +7,7 @@ struct MenuBarView: View {
     @ObservedObject var coordinator: DesktopWallpaperCoordinator
     @ObservedObject var libraryStore: WallpaperLibraryStore
     @ObservedObject var telemetryModel: TelemetryViewModel
+    let onRegisterWindowOpener: (@escaping () -> Void) -> Void
     let onOpenMain: () -> Void
     let onCheckForUpdates: () -> Void
     @Environment(\.openWindow) private var openWindow
@@ -115,18 +116,20 @@ struct MenuBarView: View {
 
             HStack(spacing: 6) {
                 Button("打开 MacPaper") {
-                    openWindow(id: "main")
+                    onRegisterWindowOpener { [openWindow] in
+                        openWindow(id: "main")
+                    }
                     onOpenMain()
-                    NSApp.activate(ignoringOtherApps: true)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
 
                 Button {
-                    openWindow(id: "main")
+                    onRegisterWindowOpener { [openWindow] in
+                        openWindow(id: "main")
+                    }
                     onOpenMain()
                     onCheckForUpdates()
-                    NSApp.activate(ignoringOtherApps: true)
                 } label: {
                     Label("检查更新", systemImage: "arrow.down.app")
                 }
@@ -145,6 +148,11 @@ struct MenuBarView: View {
         }
         .padding(14)
         .frame(width: 300)
+        .onAppear {
+            onRegisterWindowOpener { [openWindow] in
+                openWindow(id: "main")
+            }
+        }
     }
 
     private var telemetryPill: some View {

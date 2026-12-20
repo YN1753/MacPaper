@@ -16,12 +16,27 @@ struct SteamWorkshopBrowseView: View {
         "Anime", "Cyberpunk", "Landscape", "Abstract", "Sci-Fi", "Minimal", "Music", "4K"
     ]
 
-    private let typeOptions = [
-        ("All", "全部"),
-        ("Scene", "Scene"),
-        ("Video", "Video"),
-        ("Web", "Web")
+    private let typeOptions: [ThemedDropdownOption<String>] = [
+        ThemedDropdownOption(value: "All", title: "全部"),
+        ThemedDropdownOption(value: "Scene", title: "Scene"),
+        ThemedDropdownOption(value: "Video", title: "Video"),
+        ThemedDropdownOption(value: "Web", title: "Web")
     ]
+
+    private let sortOptions: [ThemedDropdownOption<SteamWorkshopQueryType>] = SteamWorkshopQueryType.allCases
+        .filter { $0 != .textSearch }
+        .map { qType in
+            let symbol: String
+            switch qType {
+            case .trend: symbol = "flame"
+            case .mostSubscribed: symbol = "arrow.down.circle"
+            case .topRated: symbol = "star"
+            case .latest: symbol = "clock"
+            case .recentlyUpdated: symbol = "arrow.triangle.2.circlepath"
+            case .textSearch: symbol = "magnifyingglass"
+            }
+            return ThemedDropdownOption(value: qType, title: qType.displayName, symbol: symbol)
+        }
 
     var body: some View {
         if !steamSession.isLoggedIn {
@@ -144,80 +159,104 @@ struct SteamWorkshopBrowseView: View {
     private var filterHeader: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                Picker("排序", selection: $viewModel.browseQueryType) {
-                    ForEach(SteamWorkshopQueryType.allCases.filter { $0 != .textSearch }) { qType in
-                        Text(qType.displayName).tag(qType)
-                    }
-                }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .frame(width: 112)
-                .onChange(of: viewModel.browseQueryType) { _, newType in
-                    if newType == .mostSubscribed || newType == .topRated {
-                        viewModel.browseTimeRange = .allTime
-                    } else if newType == .trend && viewModel.browseTimeRange == .allTime {
-                        viewModel.browseTimeRange = .week
-                    }
-                    Task { @MainActor in
-                        await viewModel.browseWorkshop(reset: true)
-                    }
-                }
-
-                if viewModel.browseQueryType == .trend
-                    || viewModel.browseQueryType == .mostSubscribed
-                    || viewModel.browseQueryType == .topRated {
-                    Picker("时间范围", selection: $viewModel.browseTimeRange) {
-                        ForEach(WorkshopTimeRange.allCases.filter { range in
-                            viewModel.browseQueryType == .trend ? range != .allTime : true
-                        }) { range in
-                            Text(range.displayName).tag(range)
+                ThemedDropdown(
+                    selection: $viewModel.browseQueryType,
+                    options: sortOptions,
+                    popoverMinWidth: 150,
+                    onChange: { newType in
+                        if newType == .mostSubscribed || newType == .topRated {
+                            viewModel.browseTimeRange = .allTime
+                        } else if newType == .trend && viewModel.browseTimeRange == .allTime {
+                            viewModel.browseTimeRange = .week
                         }
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                    .frame(width: 96)
-                    .onChange(of: viewModel.browseTimeRange) { _, _ in
                         Task { @MainActor in
                             await viewModel.browseWorkshop(reset: true)
                         }
                     }
+                )
+                .frame(width: 128)
+
+                if viewModel.browseQueryType == .trend
+                    || viewModel.browseQueryType == .mostSubscribed
+                    || viewModel.browseQueryType == .topRated {
+                    let timeOptions: [ThemedDropdownOption<WorkshopTimeRange>] = WorkshopTimeRange.allCases
+                        .filter { viewModel.browseQueryType == .trend ? $0 != .allTime : true }
+                        .map { ThemedDropdownOption(value: $0, title: $0.displayName, symbol: "calendar") }
+                    ThemedDropdown(
+                        selection: $viewModel.browseTimeRange,
+                        options: timeOptions,
+                        popoverMinWidth: 136,
+                        onChange: { _ in
+                            Task { @MainActor in
+                                await viewModel.browseWorkshop(reset: true)
+                            }
+                        }
+                    )
+                    .frame(width: 112)
                 }
 
+                // Themed search field capsule
                 HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
                     TextField("搜索创意工坊壁纸…", text: $viewModel.browseSearchText)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(minWidth: 160, maxWidth: 320)
+                        .textFieldStyle(.plain)
+                        .font(.callout)
                         .onSubmit {
                             Task { @MainActor in
                                 await viewModel.browseWorkshop(reset: true)
                             }
                         }
-
-                    Button {
-                        Task { @MainActor in
-                            await viewModel.browseWorkshop(reset: true)
+                    if !viewModel.browseSearchText.isEmpty {
+                        Button {
+                            viewModel.browseSearchText = ""
+                            Task { @MainActor in
+                                await viewModel.browseWorkshop(reset: true)
+                            }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.tertiary)
                         }
-                    } label: {
-                        Label("搜索", systemImage: "magnifyingglass")
-                    }
-                    .buttonStyle(.bordered)
-                }
-
-                Spacer()
-
-                Picker("类型", selection: $viewModel.browseTypeFilter) {
-                    ForEach(typeOptions, id: \.0) { raw, label in
-                        Text(label).tag(raw)
+                        .buttonStyle(.plain)
                     }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 224)
-                .onChange(of: viewModel.browseTypeFilter) { _, _ in
+                .padding(.horizontal, 10)
+                .frame(minWidth: 170, maxWidth: 320, minHeight: 30)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 1)
+                        .allowsHitTesting(false)
+                )
+
+                Button {
                     Task { @MainActor in
                         await viewModel.browseWorkshop(reset: true)
                     }
+                } label: {
+                    Text("搜索")
+                        .font(.callout.weight(.medium))
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+
+                Spacer(minLength: 8)
+
+                ThemedSegmentedControl(
+                    selection: $viewModel.browseTypeFilter,
+                    options: typeOptions,
+                    onChange: { _ in
+                        Task { @MainActor in
+                            await viewModel.browseWorkshop(reset: true)
+                        }
+                    }
+                )
+                .frame(width: 232)
             }
 
             HStack(spacing: 12) {

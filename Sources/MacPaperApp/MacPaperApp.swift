@@ -228,6 +228,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
         }
+        NSWindow.allowsAutomaticWindowTabbing = false
         NSApp.setActivationPolicy(.regular)
         viewModel?.bootstrap()
     }
@@ -237,16 +238,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            if let existing = NSApp.windows.first(where: { $0.canBecomeMain && $0.level == .normal }) {
-                existing.makeKeyAndOrderFront(nil)
-            } else {
-                openMainWindow?()
+    func showMainWindow() {
+        let existing = NSApp.windows.first(where: { window in
+            window.identifier?.rawValue == "main"
+        }) ?? NSApp.windows.first(where: { window in
+            (window.isVisible || window.isMiniaturized)
+                && window.canBecomeMain
+                && window.level == .normal
+                && !(window is NSPanel)
+                && !(window is DesktopWindow)
+        })
+
+        if let existing {
+            if existing.isMiniaturized {
+                existing.deminiaturize(nil)
             }
-            NSApp.activate(ignoringOtherApps: true)
+            existing.makeKeyAndOrderFront(nil)
+        } else {
+            openMainWindow?()
         }
-        return true
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showMainWindow()
+        return false
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -292,7 +308,7 @@ struct MacPaperGUIApp: App {
     @StateObject private var viewModel = AppViewModel()
 
     var body: some Scene {
-        WindowGroup("MacPaper", id: "main") {
+        Window("MacPaper", id: "main") {
             MainContentView(viewModel: viewModel)
                 .frame(minWidth: 920, minHeight: 580)
                 .background(WindowOpenerBridge(appDelegate: appDelegate))
@@ -367,8 +383,11 @@ struct MacPaperGUIApp: App {
                 coordinator: viewModel.coordinator,
                 libraryStore: viewModel.libraryStore,
                 telemetryModel: viewModel.telemetryModel,
+                onRegisterWindowOpener: { opener in
+                    appDelegate.openMainWindow = opener
+                },
                 onOpenMain: {
-                    appDelegate.openMainWindow?()
+                    appDelegate.showMainWindow()
                 },
                 onCheckForUpdates: {
                     viewModel.checkForUpdatesManually()

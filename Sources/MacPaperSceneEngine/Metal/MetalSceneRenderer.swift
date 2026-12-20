@@ -638,6 +638,10 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
                 let speed = resolveGlobalSpeed(for: system.definition.speed)
                 let pColor = system.definition.color.resolve(using: properties)
 
+                let resolvedParticleTex = system.definition.texturePath
+                    .flatMap { textureCache.texture(forPath: $0, in: document) }
+                let usingFallbackParticleTex = (resolvedParticleTex == nil)
+
                 system.update(
                     dt: dt,
                     orthoWidth: orthoW,
@@ -645,12 +649,13 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
                     parallaxOffset: parallaxShift,
                     densityScale: density,
                     speedScale: speed,
-                    baseColor: pColor
+                    baseColor: pColor,
+                    maxSizeOverride: usingFallbackParticleTex ? 48.0 : nil,
+                    alphaScale: usingFallbackParticleTex ? 0.35 : 1.0
                 )
 
                 if system.activeCount > 0 {
-                    let tex = system.definition.texturePath
-                        .flatMap { textureCache.texture(forPath: $0, in: document) }
+                    let tex = resolvedParticleTex
                         ?? textureCache.defaultParticleTexture
                         ?? textureCache.fallbackWhiteTexture
 
@@ -704,11 +709,12 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
 
             guard let boundTexture = texture ?? textureCache.fallbackWhiteTexture else { continue }
 
-            // Resolve optional effect mask texture (e.g. masks/waterwaves_mask_*.tex)
+            // Resolve optional effect mask texture (e.g. masks/waterwaves_mask_*.tex) preserving mask uvScale
             let maskPath = layer.effects.first(where: { $0.maskTexturePath != nil && $0.visible.resolve(using: properties) })?.maskTexturePath
-            let maskTexture = maskPath.flatMap { textureCache.texture(forPath: $0, in: document) }
+            let maskTexInfo = maskPath.flatMap { textureCache.textureInfo(forPath: $0, in: document) }
 
             let uvScale = texInfo?.uvScale ?? SIMD2<Float>(1, 1)
+            let maskUVScale = maskTexInfo?.uvScale ?? SIMD2<Float>(1, 1)
             let spriteUVRect = resolveSpriteUVRect(for: texInfo, time: t)
 
             let uniforms = buildLayerUniforms(
@@ -722,8 +728,9 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
                 isSolid: isSolid,
                 colorAdjust: colorAdj,
                 uvScale: uvScale,
+                maskUVScale: maskUVScale,
                 spriteUVRect: spriteUVRect,
-                hasMask: maskTexture != nil
+                hasMask: maskTexInfo != nil
             )
 
             let offset = layerUniformSlot * alignedLayerStride
@@ -736,8 +743,11 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
             encoder.setVertexBuffer(layerBuffer, offset: offset, index: 0)
             encoder.setFragmentBuffer(layerBuffer, offset: offset, index: 0)
             encoder.setFragmentTexture(boundTexture, index: 0)
-            if let maskTex = maskTexture ?? textureCache.fallbackWhiteTexture {
+            if let maskTex = maskTexInfo?.texture ?? textureCache.fallbackWhiteTexture {
                 encoder.setFragmentTexture(maskTex, index: 1)
+            }
+            if let maskSamp = linearClampSampler {
+                encoder.setFragmentSamplerState(maskSamp, index: 1)
             }
 
             let hasScroll = layer.effects.contains { $0.kind == .scroll && $0.visible.resolve(using: properties) }
@@ -793,6 +803,7 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
         isSolid: Bool,
         colorAdjust: SIMD4<Float>,
         uvScale: SIMD2<Float>,
+        maskUVScale: SIMD2<Float>,
         spriteUVRect: SIMD4<Float>,
         hasMask: Bool
     ) -> LayerUniforms {
@@ -813,39 +824,47 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
 
         let baseColor = layer.color.resolve(using: properties)
         u.color = SIMD4<Float>(baseColor, 0)
-        u.godraysOrigin = SIMD4<Float>(0.5, 0.85, 0, isSolid ? 1 : 0)
-        u.colorAdjust = SIMD4<Float>(colorAdjust.x, colorAdjust.y, colorAdjust.z, hasMask ? 1.0 : 0.0)
+        u.godraysOrigin = SIMD4<Float>(0.5, 0.5, 0, isSolid ? 1 : 0)
+        u.colorAdjust = SIMD4<Float>(colorAdjust.x, colorAdjust.y, colorAdjust.z, 0)
         u.uvScaleAndMask = SIMD4<Float>(uvScale.x, uvScale.y, 0, 0)
         u.spriteUVRect = spriteUVRect
+        u.maskUVScaleAndGodrays = SIMD4<Float>(maskUVScale.x, maskUVScale.y, 0.65, 0.45)
 
         var pulseFactor: Float = 1.0
+        var maskBits: UInt32 = 0
+        var foliageUsesMask: UInt32 = 0
         for effect in layer.effects {
             guard effect.visible.resolve(using: properties) else { continue }
             let speed = effect.speed.resolve(using: properties)
             let strength = effect.strength.resolve(using: properties)
+            let effectHasMask = hasMask && (effect.maskTexturePath != nil)
 
             switch effect.kind {
             case .scroll:
+                if effectHasMask { maskBits |= (1 << 0) }
                 u.scrollAndShake.x += effect.speedX * speed * time
                 u.scrollAndShake.y += effect.speedY * speed * time
             case .shake:
-                let amp = strength * 0.015
-                let freq = max(0.1, effect.frequency) * max(0.1, speed)
-                u.scrollAndShake.z += sin(time * 7.3 * freq) * amp
-                u.scrollAndShake.w += cos(time * 5.9 * freq) * amp * 0.7
+                if effectHasMask { maskBits |= (1 << 1) }
+                u.shakeAndPulse.x = strength
+                u.shakeAndPulse.y = max(0.0, speed)
+                u.shakeAndPulse.z = max(0.1, effect.frequency)
             case .waterwaves:
+                if effectHasMask { maskBits |= (1 << 2) }
                 u.waveParams.x = speed
                 u.waveParams.y = effect.scale
                 u.waveParams.z = strength
                 u.waveExtra.x = effect.direction
                 u.waveExtra.y = effect.exponent
             case .spin:
+                if effectHasMask { maskBits |= (1 << 3) }
                 u.uvScaleAndMask.z = speed
                 u.effectParams.x = effect.center.x
                 u.effectParams.y = effect.center.y
                 u.effectParams.z = effect.radius
                 u.waveExtra.z = effect.ratio
             case .twirl:
+                if effectHasMask { maskBits |= (1 << 4) }
                 u.uvScaleAndMask.w = effect.amount
                 u.effectParams.x = effect.center.x
                 u.effectParams.y = effect.center.y
@@ -853,19 +872,29 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
                 u.effectParams.w = speed
                 u.waveExtra.w = effect.phase
             case .foliage:
+                if effectHasMask {
+                    maskBits |= (1 << 5)
+                    foliageUsesMask = 1
+                }
                 u.waveParams.w = strength * 0.06
                 u.foliageAndTint.x = speed
                 u.foliageAndTint.y = effect.frequency
             case .pulse:
+                if effectHasMask { maskBits |= (1 << 6) }
                 let wave = 0.5 + 0.5 * sin(time * speed)
                 pulseFactor *= effect.minAlpha + (effect.maxAlpha - effect.minAlpha) * wave
+                if layer.blendMode == .normal || effect.maskTexturePath != nil {
+                    u.shakeAndPulse.w = 1.0
+                }
             case .tint:
+                if effectHasMask { maskBits |= (1 << 7) }
                 let tc = effect.color.resolve(using: properties)
                 u.tintColor.x = tc.x
                 u.tintColor.y = tc.y
                 u.tintColor.z = tc.z
                 u.foliageAndTint.z = strength
             case .godrays:
+                if effectHasMask { maskBits |= (1 << 8) }
                 let rc = effect.color.resolve(using: properties)
                 u.tintColor.x = rc.x
                 u.tintColor.y = rc.y
@@ -875,9 +904,12 @@ public final class MetalSceneRenderer: NSObject, MTKViewDelegate {
                 u.godraysOrigin.x = effect.origin.x
                 u.godraysOrigin.y = effect.origin.y
                 u.godraysOrigin.z = 1.0
+                u.maskUVScaleAndGodrays.z = effect.threshold
+                u.maskUVScaleAndGodrays.w = effect.rayLength
             }
         }
         u.foliageAndTint.w = pulseFactor
+        u.effectMaskBits = SIMD4<UInt32>(maskBits, hasMask ? 1 : 0, foliageUsesMask, 0)
 
         // Add subtle camera shake if enabled
         if document.camera.shakeEnabled && document.camera.shakeAmplitude > 0 {
